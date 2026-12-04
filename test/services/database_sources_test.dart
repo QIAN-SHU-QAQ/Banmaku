@@ -27,7 +27,7 @@ void main() {
   );
 
   test('数据源配置：默认值、持久化、主源 id', () async {
-    expect(db.getSources().length, 2);
+    expect(db.getSources().length, SourceConfig.defaults().length);
     expect(db.getActiveSourceId(), isNull);
 
     const custom = SourceConfig(

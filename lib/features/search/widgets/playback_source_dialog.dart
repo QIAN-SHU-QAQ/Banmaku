@@ -8,16 +8,18 @@ import '../../../services/playback_source_probe.dart';
 
 Future<VideoModel?> choosePlaybackSource(
   BuildContext context,
-  List<VideoModel> versions,
-) => showDialog<VideoModel>(
+  List<VideoModel> versions, {
+  String? notice,
+}) => showDialog<VideoModel>(
   context: context,
-  builder: (_) => _PlaybackSourceDialog(versions: versions),
+  builder: (_) => _PlaybackSourceDialog(versions: versions, notice: notice),
 );
 
 class _PlaybackSourceDialog extends StatefulWidget {
-  const _PlaybackSourceDialog({required this.versions});
+  const _PlaybackSourceDialog({required this.versions, this.notice});
 
   final List<VideoModel> versions;
+  final String? notice;
 
   @override
   State<_PlaybackSourceDialog> createState() => _PlaybackSourceDialogState();
@@ -94,6 +96,7 @@ class _PlaybackSourceDialogState extends State<_PlaybackSourceDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text([work.title, work.year].whereType<String>().join(' · ')),
+            if (widget.notice != null) Text(widget.notice!),
             const SizedBox(height: 12),
             for (final version in widget.versions)
               ListTile(

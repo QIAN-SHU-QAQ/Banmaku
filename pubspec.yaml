@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.0+4
+version: 1.1.0+20
 
 environment:
   sdk: ^3.7.2
@@ -70,6 +70,7 @@ dependencies:
   uuid: ^4.5.1
   url_launcher: ^6.3.1
   window_manager: ^0.5.2
+  screen_retriever: ^0.2.2
   canvas_danmaku: ^0.3.3
   crypto: ^3.0.8
 
@@ -95,6 +96,10 @@ flutter:
 
   assets:
     - windows/runner/resources/banmaku_icon.png
+    - assets/catalog/bangumi.json.gz
+    - assets/catalog/NOTICE.txt
+    - assets/shaders/
+    - assets/art/
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images

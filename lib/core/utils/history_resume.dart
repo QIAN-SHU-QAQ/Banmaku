@@ -150,3 +150,25 @@ String _normalizeTitle(String input) {
   );
   return text;
 }
+
+/// Cross-source IDs and list positions are unrelated. Require a unique label.
+int? matchSourceSwitchEpisode(
+  EpisodeModel current,
+  List<EpisodeModel> candidates,
+) {
+  String label(String title) {
+    final compact = title.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+    final number = RegExp(
+      r'^(?:第|ep|episode)?0*(\d+)(?:集|话|話|期)?$',
+    ).firstMatch(compact);
+    return number == null ? compact : 'episode:${int.parse(number.group(1)!)}';
+  }
+
+  final target = label(current.title);
+  if (target.isEmpty) return null;
+  final matches = <int>[
+    for (var i = 0; i < candidates.length; i++)
+      if (label(candidates[i].title) == target) i,
+  ];
+  return matches.length == 1 ? matches.single : null;
+}

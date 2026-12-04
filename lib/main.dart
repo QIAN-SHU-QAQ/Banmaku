@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as p;
@@ -13,20 +15,28 @@ import 'app.dart';
 import 'core/config/branding.dart';
 import 'core/network/windows_proxy.dart';
 import 'core/window/player_window_bridge.dart';
+import 'core/window/window_size.dart';
 import 'features/player/player_window.dart';
 import 'providers/download_provider.dart';
 import 'services/database_service.dart';
+import 'services/catalog_service_settings.dart';
 import 'services/portable_profile.dart';
 import 'services/prefs_bridge.dart';
 import 'services/windows_profile.dart';
 
-/// 主窗口与独立播放进程共用同一个入口。
-///
-/// 打开视频时主进程会启动一个新的本程序进程，并传入
-/// `--player <json>`；子进程据此渲染播放器窗口。
+/// 主窗口入口。保留旧版 `--player` 参数的兼容路径。
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
-  installWindowsProxy();
+  LicenseRegistry.addLicense(() async* {
+    final notice = await rootBundle.loadString('assets/catalog/NOTICE.txt');
+    yield LicenseEntryWithLineBreaks(const ['Bangumi 本地作品库'], notice);
+    final artCnn = await rootBundle.loadString('assets/shaders/LICENSE');
+    yield LicenseEntryWithLineBreaks(const ['ArtCNN'], artCnn);
+    final anime4k = await rootBundle.loadString(
+      'assets/shaders/LICENSE-Anime4K',
+    );
+    yield LicenseEntryWithLineBreaks(const ['Anime4K'], anime4k);
+  });
   MediaKit.ensureInitialized();
   final playerArgIndex = args.indexOf('--player');
   final portable =
@@ -52,6 +62,9 @@ Future<void> main(List<String> args) async {
       }
       await DatabaseService().init();
     }
+    if (playerArgIndex < 0) await DatabaseService().recoverSourceSubscription();
+    await PlaybackProxy.install();
+    await CatalogServiceSettings.load();
   } catch (error) {
     runApp(
       MaterialApp(
@@ -130,11 +143,12 @@ Future<void> main(List<String> args) async {
   WindowManager? desktopWindowManager;
   if (Platform.isWindows) {
     await windowManager.ensureInitialized();
+    final size = await DesktopWindowSize.load();
     await windowManager.waitUntilReadyToShow(
-      const WindowOptions(
+      WindowOptions(
         title: appDisplayName,
-        size: Size(1280, 720),
-        minimumSize: Size(1120, 720),
+        size: size.initial,
+        minimumSize: size.minimum,
         center: true,
         titleBarStyle: TitleBarStyle.hidden,
         windowButtonVisibility: false,

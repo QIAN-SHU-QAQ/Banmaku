@@ -7,7 +7,11 @@ import '../../providers/danmaku_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../providers/theme_provider.dart';
 import '../../shared/widgets/desktop_page_header.dart';
+import '../download/download_settings_tile.dart';
+import 'app_update_widgets.dart';
+import 'network_settings_tile.dart';
 import 'source_management_screen.dart';
+import 'video_quality_settings_panel.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
@@ -17,12 +21,13 @@ class SettingsScreen extends ConsumerStatefulWidget {
 }
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
-  final _sectionKeys = List.generate(4, (_) => GlobalKey());
+  final _sectionKeys = List.generate(5, (_) => GlobalKey());
   int _selectedSection = 0;
 
   static const _sections = [
     ('主题', Icons.palette_outlined),
     ('播放器', Icons.ondemand_video_outlined),
+    ('超分与画质', Icons.auto_awesome_outlined),
     ('下载与数据源', Icons.storage_outlined),
     ('关于', Icons.info_outline),
   ];
@@ -41,6 +46,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final mode = ref.watch(themeModeProvider);
+    final appearance = ref.watch(themeAppearanceProvider);
     final playerSettings = ref.watch(playerSettingsProvider);
     final danmaku = ref.watch(danmakuSettingsProvider);
     final colors = Theme.of(context).colorScheme;
@@ -53,12 +59,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           context,
         ).textTheme.titleMedium?.copyWith(color: colors.primary),
       ),
-    );
-    Widget pending(IconData icon, String title) => ListTile(
-      enabled: false,
-      leading: Icon(icon),
-      title: Text(title),
-      subtitle: const Text('尚未开放'),
     );
     final options = [
       heading(0),
@@ -77,6 +77,39 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   : null,
           onTap: () => ref.read(themeModeProvider.notifier).setMode(option.$1),
         ),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('主题色'),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                for (final accent in ThemeAccent.values)
+                  ChoiceChip(
+                    label: Text(accent.label),
+                    avatar: CircleAvatar(backgroundColor: accent.color),
+                    selected: appearance.accent == accent,
+                    onSelected:
+                        (_) => ref
+                            .read(themeAppearanceProvider.notifier)
+                            .setAccent(accent),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      SwitchListTile(
+        secondary: const Icon(Icons.dark_mode_outlined, size: 20),
+        title: const Text('播放器始终使用深色'),
+        value: appearance.playerAlwaysDark,
+        onChanged:
+            ref.read(themeAppearanceProvider.notifier).setPlayerAlwaysDark,
+      ),
       const Divider(),
       heading(1),
       SwitchListTile(
@@ -129,7 +162,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ),
       const Divider(),
       heading(2),
-      pending(Icons.folder_outlined, '下载路径'),
+      const VideoQualitySettingsPanel(),
+      const Divider(),
+      heading(3),
+      const DownloadSettingsTile(),
+      const NetworkSettingsTile(),
       ListTile(
         leading: const Icon(Icons.source_outlined, size: 20),
         title: const Text('源管理'),
@@ -140,7 +177,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
       ),
       const Divider(),
-      heading(3),
+      heading(4),
       ListTile(
         leading: const Icon(Icons.info_outline, size: 20),
         title: const Text(appDisplayName),
@@ -159,10 +196,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               children: [const Text('视频聚合播放器')],
             ),
       ),
-      pending(Icons.update, '检查更新'),
+      const AppUpdateTile(),
     ];
     return DesktopPage(
       title: '设置',
+      showSearch: true,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final wide = constraints.maxWidth >= 760;

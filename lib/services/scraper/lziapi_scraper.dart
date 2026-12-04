@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -34,11 +35,21 @@ class _AnimeFeed {
 
 /// maccms 风格 API 数据源。
 ///
-/// 默认使用内置的两个源（LziApi 主源、360zy 备用源），但源本身由
+/// 默认以 LziApi 为主源，其余内置源为备用。片源由
 /// [SourceConfig] 驱动：用户可以新增/启停/切换数据源（见设置页）。
 /// 列表可选回退到其余启用的源。LziApi 保留旧数字 ID，其他源的作品 ID
 /// 使用固定的 `<sourceId>:` 前缀。
 class LziApiScraper extends BaseScraper {
+  static final _requestOptionsKey = Object();
+
+  /// Scope cancellation to one operation without changing shared Dio state.
+  static Future<T> withRequestOptions<T>(
+    Future<T> Function() action, {
+    required CancelToken cancelToken,
+  }) => runZoned(action, zoneValues: {_requestOptionsKey: cancelToken});
+
+  static CancelToken? get _requestToken =>
+      Zone.current[_requestOptionsKey] as CancelToken?;
   LziApiScraper({
     SourceConfig? primary,
     List<SourceConfig>? fallbacks,
@@ -102,9 +113,12 @@ class LziApiScraper extends BaseScraper {
     Map<String, dynamic> params, {
     int source = 0,
   }) async {
+    final token = _requestToken;
+    if (token?.isCancelled == true) throw token!.cancelError!;
     final response = await _httpClient.get(
       _sources[source].baseUrl,
       queryParameters: params,
+      cancelToken: token,
       options: Options(
         responseType: ResponseType.json,
         sendTimeout: const Duration(seconds: 8),
@@ -123,7 +137,9 @@ class LziApiScraper extends BaseScraper {
   }
 
   /// 同源的分类菜单与列表请求共用一次分类查询。
-  final _categoryCache = <int, Future<Map<String, _Category>>>{};
+  final _categoryCache =
+      <(int, CancelToken?), Future<Map<String, _Category>>>{};
+  final _resolvedCategories = <int, Map<String, _Category>>{};
   final _animeFeeds = <(int, String?, bool), _AnimeFeed>{};
 
   Future<Map<String, _Category>> _sourceCategories(int source) async {
@@ -134,7 +150,10 @@ class LziApiScraper extends BaseScraper {
       };
     }
 
-    final pending = _categoryCache.putIfAbsent(source, () async {
+    final cached = _resolvedCategories[source];
+    if (cached != null) return cached;
+    final key = (source, _requestToken);
+    final pending = _categoryCache.putIfAbsent(key, () async {
       final data = await _fetchData({'ac': 'list'}, source: source);
       return {
         for (final entry
@@ -147,12 +166,11 @@ class LziApiScraper extends BaseScraper {
       };
     });
     try {
-      return await pending;
-    } catch (_) {
-      if (identical(_categoryCache[source], pending)) {
-        _categoryCache.remove(source);
+      return _resolvedCategories[source] = await pending;
+    } finally {
+      if (identical(_categoryCache[key], pending)) {
+        _categoryCache.remove(key);
       }
-      rethrow;
     }
   }
 
@@ -594,7 +612,10 @@ class LziApiScraper extends BaseScraper {
 
     // 如果是 share 链接，尝试解析出 m3u8 地址
     try {
-      final response = await _httpClient.get(episodeUrl);
+      final response = await _httpClient.get(
+        episodeUrl,
+        cancelToken: _requestToken,
+      );
       final content = response.data.toString();
 
       // 从 HTML 中提取 m3u8 地址

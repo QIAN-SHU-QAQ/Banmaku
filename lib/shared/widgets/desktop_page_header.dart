@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../core/window/main_window_chrome.dart';
 
@@ -111,12 +112,14 @@ class DesktopPage extends StatelessWidget {
     required this.child,
     this.leading,
     this.actions = const [],
+    this.showSearch = false,
   });
 
   final String title;
   final Widget child;
   final Widget? leading;
   final List<Widget> actions;
+  final bool showSearch;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -124,7 +127,19 @@ class DesktopPage extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          DesktopPageHeader(title: title, leading: leading, actions: actions),
+          DesktopPageHeader(
+            title: title,
+            leading: leading,
+            actions: [
+              if (showSearch && GoRouter.maybeOf(context) != null)
+                IconButton(
+                  tooltip: '搜索作品',
+                  icon: const Icon(Icons.search_rounded),
+                  onPressed: () => context.push('/search'),
+                ),
+              ...actions,
+            ],
+          ),
           Expanded(child: child),
         ],
       ),

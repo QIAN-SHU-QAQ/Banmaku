@@ -149,7 +149,10 @@ void main() {
   test('旧历史名称有歧义时，仅旧收藏可按实际 API 地址确认来源', () async {
     final db = await seedLegacy(oldPrimary, history(oldPrimary, oldDate));
     final configs = SourceConfig.defaults();
-    await db.saveSources([configs.first.copyWith(name: '360zy'), configs.last]);
+    await db.saveSources([
+      configs.first.copyWith(name: '360zy'),
+      configs.singleWhere((source) => source.id == '360zy'),
+    ]);
     final lziWithSharedName = lzi.copyWith(source: '360zy');
 
     expect(db.favoriteForVideo(oldPrimary.copyWith(id: '360zy:42'))?.id, '42');

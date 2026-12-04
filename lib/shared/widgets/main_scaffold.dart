@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/config/branding.dart';
-import '../../core/window/main_window_chrome.dart';
 
 /// Branch indices follow routes.dart. Search is a full-window route.
 class MainScaffold extends StatelessWidget {
@@ -23,26 +22,28 @@ class MainScaffold extends StatelessWidget {
               width: 86,
               child: DecoratedBox(
                 decoration: BoxDecoration(
-                  color: colors.surfaceContainerLow,
-                  border: Border(
-                    right: BorderSide(color: colors.outlineVariant),
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Color.lerp(colors.surface, colors.primaryContainer, .74)!,
+                      Color.lerp(colors.surface, colors.primaryContainer, .38)!,
+                    ],
                   ),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const DesktopDragRegion(child: _Brand()),
+                    _Brand(
+                      showLabel:
+                          current != 0 ||
+                          MediaQuery.sizeOf(context).width < 966,
+                    ),
                     const SizedBox(height: 12),
                     Expanded(
                       child: ListView(
                         padding: const EdgeInsets.symmetric(horizontal: 10),
                         children: [
-                          _NavigationItem(
-                            icon: Icons.search_rounded,
-                            label: '搜索',
-                            onTap: () => context.push('/search'),
-                          ),
-                          const SizedBox(height: 12),
                           _NavigationItem(
                             icon: Icons.explore_outlined,
                             label: '发现',
@@ -91,35 +92,69 @@ class MainScaffold extends StatelessWidget {
   }
 }
 
-class _Brand extends StatelessWidget {
-  const _Brand();
+class _Brand extends StatefulWidget {
+  const _Brand({required this.showLabel});
+  final bool showLabel;
+
+  @override
+  State<_Brand> createState() => _BrandState();
+}
+
+class _BrandState extends State<_Brand> {
+  var _clicks = 0;
+
+  void _showEasterEgg() {
+    setState(() => _clicks++);
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.removeCurrentSnackBar();
+    messenger.showSnackBar(
+      const SnackBar(
+        content: Text('今天看哪部？'),
+        duration: Duration(milliseconds: 1800),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     return Tooltip(
       message: appDisplayName,
-      child: SizedBox(
-        height: 58,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Image.asset(
-              appIconAsset,
-              width: 34,
-              height: 34,
-              cacheWidth: 128,
-              excludeFromSemantics: true,
-            ),
-            const SizedBox(height: 3),
-            Text(
-              appDisplayName,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(
-                context,
-              ).textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w700),
-            ),
-          ],
+      child: InkWell(
+        onTap: _showEasterEgg,
+        child: SizedBox(
+          height: 66,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              TweenAnimationBuilder<double>(
+                key: ValueKey(_clicks),
+                tween: Tween(begin: _clicks == 0 ? 1 : .78, end: 1),
+                duration: const Duration(milliseconds: 360),
+                curve: Curves.easeOutBack,
+                builder:
+                    (_, scale, child) =>
+                        Transform.scale(scale: scale, child: child),
+                child: Image.asset(
+                  appIconAsset,
+                  width: 40,
+                  height: 40,
+                  cacheWidth: 128,
+                  excludeFromSemantics: true,
+                ),
+              ),
+              if (widget.showLabel) ...[
+                const SizedBox(height: 3),
+                Text(
+                  appDisplayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(
+                    context,
+                  ).textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w700),
+                ),
+              ],
+            ],
+          ),
         ),
       ),
     );

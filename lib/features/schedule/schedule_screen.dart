@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:ui' show PointerDeviceKind;
 
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:banmaku/shared/widgets/bangumi_image.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../shared/widgets/desktop_page_header.dart';
 import 'airing_schedule.dart';
+import 'airing_navigation.dart';
 
 const _daysPerPage = 7;
 const _weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
@@ -32,8 +32,8 @@ class ScheduleScreen extends StatefulWidget {
 }
 
 class _ScheduleScreenState extends State<ScheduleScreen> {
-  late final AiringScheduleLoader _load =
-      widget.load ?? AiringScheduleRepository().load;
+  final _repository = AiringScheduleRepository();
+  late final AiringScheduleLoader _load = widget.load ?? _repository.load;
   late DateTime _start = _addDays(widget.now(), 0);
   late Future<List<AiringEpisode>> _schedule;
   CancelToken? _cancelToken;
@@ -155,11 +155,19 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                       title: '这 7 天暂无放送安排',
                     );
                   }
-                  return _ScheduleBoard(
-                    key: ValueKey(_start),
-                    start: _start,
-                    now: now,
-                    episodes: episodes,
+                  return Column(
+                    children: [
+                      if (_repository.cachedAt case final cached?)
+                        Text('缓存放送安排 · ${cached.toLocal()}'),
+                      Expanded(
+                        child: _ScheduleBoard(
+                          key: ValueKey(_start),
+                          start: _start,
+                          now: now,
+                          episodes: episodes,
+                        ),
+                      ),
+                    ],
                   );
                 },
               ),
@@ -475,13 +483,9 @@ class _EpisodeTile extends StatelessWidget {
         message: '搜索 ${episode.title}',
         child: InkWell(
           borderRadius: radius,
-          onTap:
-              () => context.push(
-                Uri(
-                  path: '/search',
-                  queryParameters: {'q': episode.title, 'from': 'schedule'},
-                ).toString(),
-              ),
+          onTap: () => openAiringEpisode(context, episode),
+          onLongPress:
+              () => openAiringEpisode(context, episode, chooseAgain: true),
           child: Padding(
             padding: const EdgeInsets.all(8),
             child: Column(
@@ -559,7 +563,7 @@ class _Cover extends StatelessWidget {
           child:
               url == null
                   ? fallback
-                  : CachedNetworkImage(
+                  : BangumiImage(
                     imageUrl: url!,
                     fit: BoxFit.cover,
                     placeholder: (_, _) => fallback,

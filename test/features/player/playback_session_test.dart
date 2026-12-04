@@ -87,6 +87,31 @@ void main() {
   });
   tearDown(() async => session.close());
 
+  test('地址解析不消耗媒体续播确认窗口', () async {
+    await session.close();
+    final resolveGate = Completer<String>();
+    platform = FakePlatform();
+    session = PlaybackSession(
+      player: Player(platformPlayer: platform),
+      initialUrl: 'https://example.test/1.m3u8',
+      initialTitle: 'QA',
+      startAt: 60,
+      resolveInput: (_) => resolveGate.future,
+      resumeTimeout: const Duration(milliseconds: 50),
+    );
+    final opening = session.open();
+    await Future<void>.delayed(const Duration(milliseconds: 90));
+    final failedDuringResolution = session.resumeFailed;
+    resolveGate.complete('https://example.test/resolved.m3u8');
+    await opening;
+    platform.emitPosition(const Duration(seconds: 60));
+    platform.emitPosition(const Duration(seconds: 61));
+    await pumpEventQueue();
+    expect(failedDuringResolution, isFalse);
+    expect(session.resumeFailed, isFalse);
+    expect(session.resumePending, isFalse);
+  });
+
   test('续播起点在加载时传入，确认前保持 pending 且不改写历史进度', () async {
     await session.open();
     expect(session.ready, true);

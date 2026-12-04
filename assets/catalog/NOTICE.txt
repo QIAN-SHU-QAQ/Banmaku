@@ -1,0 +1,21 @@
+Banmaku 本地作品库 / Bundled animation catalog
+
+条目资料来自 Bangumi 番组计划及其维基贡献者。
+Source: Bangumi and its wiki contributors.
+https://github.com/bangumi/Archive
+https://bgm.tv/about/copyright
+Creative Commons Attribution-ShareAlike 3.0 Unported
+https://creativecommons.org/licenses/by-sa/3.0/
+
+Bangumi Archive: dump-2026-11-24.210413Z.zip
+https://github.com/bangumi/Archive/releases/download/archive/dump-2026-11-24.210413Z.zip
+SHA-256: e42c5d06186db4f793f3aab098400772310eed16add70f2191b407af75255d3f
+
+Banmaku 筛选了非成人动画条目和浏览、搜索所需字段，提取别名并按收藏热度排序。
+Banmaku filters non-adult animation entries, selects catalog and search
+fields, extracts aliases, and sorts by collection activity.
+This asset contains textual metadata and no artwork.
+
+2026-12-02: Regenerated from the same verified archive, retaining exact full
+premiere dates, total collection counts and rating counts. Partial or invalid
+dates stay unknown; no year-only date is promoted into a season.

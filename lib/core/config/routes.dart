@@ -1,3 +1,4 @@
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../features/home/home_screen.dart';
@@ -91,11 +92,17 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state) {
           final id = state.pathParameters['id']!;
           final saved = state.extra;
+          final isCatalog = state.uri.queryParameters['catalog'] == '1';
           return DetailScreen(
             id: id,
             autoplay: state.uri.queryParameters['play'] == '1',
             chooseEpisode: state.uri.queryParameters['chooseEpisode'] == '1',
+            targetEpisode: int.tryParse(
+              state.uri.queryParameters['episode'] ?? '',
+            ),
             savedVideo: saved is VideoModel ? saved : null,
+            catalogWork: isCatalog && saved is VideoModel ? saved : null,
+            sourceVersions: saved is List<VideoModel> ? saved : const [],
           );
         },
       ),
@@ -104,6 +111,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state) {
           final extra = state.extra as Map<String, dynamic>;
           return PlayerScreen(
+            key: ObjectKey(extra),
             videoUrl: extra['videoUrl'] as String,
             title: extra['title'] as String,
             episodes: extra['episodes'] as List<Map<String, String>>?,

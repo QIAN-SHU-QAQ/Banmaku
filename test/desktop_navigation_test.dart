@@ -5,8 +5,10 @@ import 'package:banmaku/app.dart';
 import 'package:banmaku/providers/home_provider.dart';
 import 'package:banmaku/providers/scraper_provider.dart';
 import 'fakes.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
   for (final size in [const Size(1120, 720), const Size(1440, 900)]) {
     testWidgets('desktop navigation and search at $size', (tester) async {
       tester.view.physicalSize = size;

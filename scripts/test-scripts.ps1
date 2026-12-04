@@ -199,6 +199,22 @@ try {
         Write-Host "FAIL: package: junction parent with new leaf"
     }
     Test-SourceIntact "package: junction parent with new leaf" $fake8
+
+    # 9. A failed integrity-label command is an actionable deploy error.
+    $root9 = New-TempRoot "deploy_integrity_failure"
+    $build9 = Join-Path $root9 "build"
+    New-FakeBuild $build9
+    function icacls { $global:LASTEXITCODE = 13 }
+    try {
+        Run-ExpectFailure "deploy: integrity reset failed" $deployScript @{
+            BuildDir = $build9
+            TargetDir = (Join-Path $root9 "target")
+            SkipShortcut = $true
+        } "完整性标签"
+    } finally {
+        Remove-Item Function:icacls
+    }
+    Test-SourceIntact "deploy: integrity reset failed" $build9
 } finally {
     # Remove junctions first: Remove-Item -Recurse could follow them.
     if ($null -ne $script:junctions) {
@@ -229,3 +245,4 @@ if ($script:failures.Count -gt 0) {
 
 Write-Host ""
 Write-Host "脚本边界回归全部通过。"
+exit 0

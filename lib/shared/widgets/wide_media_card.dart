@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:banmaku/shared/widgets/bangumi_image.dart';
 
 /// 收藏和观看历史共用的媒体卡片。
 class WideMediaCard extends StatelessWidget {
@@ -19,6 +19,7 @@ class WideMediaCard extends StatelessWidget {
   final VoidCallback? onResume;
   final VoidCallback? onLongPress;
   final VoidCallback? onRemove;
+  final Widget? trailing;
 
   const WideMediaCard({
     super.key,
@@ -31,6 +32,7 @@ class WideMediaCard extends StatelessWidget {
     this.onResume,
     this.onLongPress,
     this.onRemove,
+    this.trailing,
   });
 
   @override
@@ -62,7 +64,7 @@ class WideMediaCard extends StatelessWidget {
                   fit: StackFit.expand,
                   children: [
                     if (coverUrl != null && coverUrl!.isNotEmpty)
-                      CachedNetworkImage(
+                      BangumiImage(
                         imageUrl:
                             coverUrl!.startsWith('http')
                                 ? coverUrl!
@@ -179,6 +181,7 @@ class WideMediaCard extends StatelessWidget {
                   ),
                   onPressed: onRemove,
                 ),
+              if (trailing != null) trailing!,
             ],
           ),
         ),

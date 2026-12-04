@@ -8,10 +8,12 @@ class DesktopWindowChrome extends StatefulWidget {
     super.key,
     required this.manager,
     required this.child,
+    this.onResize,
   });
 
   final WindowManager manager;
   final Widget child;
+  final Future<void> Function(Size)? onResize;
 
   @override
   State<DesktopWindowChrome> createState() => _DesktopWindowChromeState();
@@ -20,6 +22,7 @@ class DesktopWindowChrome extends StatefulWidget {
 class _DesktopWindowChromeState extends State<DesktopWindowChrome>
     with WindowListener {
   bool _maximized = false;
+  Timer? _resizeTimer;
 
   @override
   void initState() {
@@ -64,7 +67,28 @@ class _DesktopWindowChromeState extends State<DesktopWindowChrome>
   void onWindowLeaveFullScreen() => unawaited(_readWindowState(widget.manager));
 
   @override
+  void onWindowResized() {
+    if (widget.onResize == null) return;
+    _resizeTimer?.cancel();
+    _resizeTimer = Timer(const Duration(milliseconds: 200), _rememberSize);
+  }
+
+  Future<void> _rememberSize() async {
+    final manager = widget.manager;
+    try {
+      if (await manager.isMaximized() || await manager.isFullScreen()) return;
+      final size = await manager.getSize();
+      if (mounted && manager == widget.manager) {
+        await widget.onResize?.call(size);
+      }
+    } catch (error) {
+      debugPrint('记住窗口尺寸失败: $error');
+    }
+  }
+
+  @override
   void dispose() {
+    _resizeTimer?.cancel();
     widget.manager.removeListener(this);
     super.dispose();
   }

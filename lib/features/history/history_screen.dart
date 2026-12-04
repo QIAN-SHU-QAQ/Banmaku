@@ -15,6 +15,7 @@ class HistoryScreen extends ConsumerWidget {
 
     return DesktopPage(
       title: '历史',
+      showSearch: true,
       actions: [
         TextButton(
           onPressed: history.isEmpty ? null : () => _confirmClear(context, ref),

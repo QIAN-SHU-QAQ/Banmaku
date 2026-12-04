@@ -55,7 +55,7 @@ Future<bool> _probe(Uri uri, CancelToken token) async {
   if (!uri.path.toLowerCase().endsWith('.m3u8') &&
       !response.realUri.path.toLowerCase().endsWith('.m3u8') &&
       !_contentType(response).contains('mpegurl')) {
-    return _hasSample(response, segment: false);
+    return _hasSample(response);
   }
 
   var playlist = await _readPlaylist(response);
@@ -69,7 +69,7 @@ Future<bool> _probe(Uri uri, CancelToken token) async {
     token,
     sample: true,
   );
-  return _hasSample(segment, segment: true);
+  return _hasSample(segment);
 }
 
 Future<Response<ResponseBody>> _fetch(
@@ -102,10 +102,7 @@ Future<M3u8Playlist> _readPlaylist(Response<ResponseBody> response) async {
   return M3u8Parser.parse(text, baseUrl: response.realUri.toString());
 }
 
-Future<bool> _hasSample(
-  Response<ResponseBody> response, {
-  required bool segment,
-}) async {
+Future<bool> _hasSample(Response<ResponseBody> response) async {
   final bytes = await _readPrefix(response, _sampleSize);
   if (bytes.isEmpty) return false;
   final type = _contentType(response);
@@ -120,16 +117,32 @@ Future<bool> _hasSample(
       _markupStart.hasMatch(prefix)) {
     return false;
   }
-  if (segment || type.startsWith('video/') || type.startsWith('audio/')) {
-    // 错误页也可能返回 200。视频分片和音视频容器都有二进制字节。
-    return bytes.any(
-      (byte) => byte < 32 && byte != 9 && byte != 10 && byte != 13,
-    );
+  // 检查容器签名，避免把截断数据或伪装成视频的错误响应当作媒体。
+  // 片段抽样仍只确认响应含媒体数据，完整解码交给播放器。
+  bool startsWith(List<int> signature) {
+    if (bytes.length < signature.length) return false;
+    for (var i = 0; i < signature.length; i++) {
+      if (bytes[i] != signature[i]) return false;
+    }
+    return true;
   }
-  // 部分直链 CDN 使用 application/octet-stream。
-  return (bytes.length >= 8 &&
-          ascii.decode(bytes.sublist(4, 8), allowInvalid: true) == 'ftyp') ||
-      (bytes.length > 188 && bytes[0] == 0x47 && bytes[188] == 0x47);
+
+  bool hasTransportPackets(int offset, int stride) =>
+      bytes.length >= offset + stride + 4 &&
+      bytes[offset] == 0x47 &&
+      bytes[offset + stride] == 0x47;
+
+  final box =
+      bytes.length < 8
+          ? ''
+          : ascii.decode(bytes.sublist(4, 8), allowInvalid: true);
+  return hasTransportPackets(0, 188) ||
+      hasTransportPackets(4, 192) ||
+      const {'ftyp', 'styp', 'moof', 'sidx', 'moov', 'mdat'}.contains(box) ||
+      startsWith(const [0x1a, 0x45, 0xdf, 0xa3]) || // Matroska, WebM
+      startsWith(const [0x00, 0x00, 0x01, 0xba]) || // MPEG program stream
+      startsWith(const [0x46, 0x4c, 0x56, 0x01]) || // FLV
+      startsWith(const [0x4f, 0x67, 0x67, 0x53]); // Ogg
 }
 
 Future<Uint8List> _readPrefix(

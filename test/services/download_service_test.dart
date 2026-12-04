@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:banmaku/services/download_service.dart';
 import 'package:banmaku/services/m3u8/m3u8_downloader.dart';
@@ -16,6 +18,7 @@ class _Adapter implements HttpClientAdapter {
   final Map<String, List<int>> responses;
   final Map<String, Duration> delays = {};
   final List<String> requests = [];
+  final Map<String, String> contentTypes = {};
 
   @override
   Future<ResponseBody> fetch(
@@ -42,11 +45,61 @@ class _Adapter implements HttpClientAdapter {
         },
       );
     }
-    return ResponseBody.fromBytes(data, 200);
+    return ResponseBody.fromBytes(
+      data,
+      200,
+      headers: {
+        if (contentTypes[url] case final String contentType)
+          Headers.contentTypeHeader: [contentType],
+      },
+    );
   }
 
   @override
   void close({bool force = false}) {}
+}
+
+class _ControlledDownloader extends M3u8Downloader {
+  final calls =
+      <({CancelToken token, Completer<M3u8DownloadResult> pending})>[];
+
+  @override
+  Future<M3u8DownloadResult> download({
+    required String url,
+    required String savePath,
+    void Function(M3u8DownloadProgress)? onProgress,
+    CancelToken? cancelToken,
+  }) {
+    final pending = Completer<M3u8DownloadResult>();
+    calls.add((token: cancelToken!, pending: pending));
+    return pending.future;
+  }
+}
+
+int Function() _holdWindowsFile(String path) {
+  final kernel = DynamicLibrary.open('kernel32.dll');
+  final create = kernel.lookupFunction<
+    IntPtr Function(
+      Pointer<Utf16>,
+      Uint32,
+      Uint32,
+      Pointer<Void>,
+      Uint32,
+      Uint32,
+      IntPtr,
+    ),
+    int Function(Pointer<Utf16>, int, int, Pointer<Void>, int, int, int)
+  >('CreateFileW');
+  final close = kernel
+      .lookupFunction<Int32 Function(IntPtr), int Function(int)>('CloseHandle');
+  final wide = path.toNativeUtf16();
+  try {
+    final handle = create(wide, 0x80000000, 1, nullptr, 3, 0x80, 0);
+    expect(handle, isNot(-1));
+    return () => close(handle);
+  } finally {
+    calloc.free(wide);
+  }
 }
 
 Future<void> _waitFor(
@@ -170,6 +223,133 @@ s1.ts
       5,
     ]);
   });
+
+  test('快速继续等待上一轮退出，删除仍能取消当前下载', () async {
+    final downloader = _ControlledDownloader();
+    final worker = DownloadService(
+      downloader: downloader,
+      baseDirectory: () async => tempDir,
+    );
+    addTearDown(worker.dispose);
+    final task = await worker.addTask(title: '急停重试', url: playlistUrl);
+    worker.pauseTask(task.id);
+    worker.resumeTask(task.id);
+    expect(downloader.calls, hasLength(1));
+    expect(worker.tasks.single.status, DownloadStatus.queued);
+    downloader.calls.first.pending.completeError(StateError('旧任务结束'));
+    await _waitFor(() => downloader.calls.length == 2);
+    final deletion = worker.removeTask(task.id);
+    expect(downloader.calls.last.token.isCancelled, isTrue);
+    expect(worker.tasks, hasLength(1));
+    downloader.calls.last.pending.completeError(StateError('新任务结束'));
+    await deletion;
+    expect(worker.tasks, isEmpty);
+  });
+
+  test('重新打开已移走的下载时标记文件缺失', () async {
+    await service.addTask(title: '外部移走', url: playlistUrl);
+    await _waitFor(
+      () => service.tasks.single.status == DownloadStatus.completed,
+    );
+    await File(service.tasks.single.savePath).delete();
+    final reopened = DownloadService(baseDirectory: () async => tempDir);
+    addTearDown(reopened.dispose);
+    await reopened.init();
+    expect(reopened.tasks.single.status.name, 'missing');
+  });
+
+  test('直链视频保存为真实容器而不是 HLS 分片', () async {
+    const url = 'https://cdn.test/signed-media?auth=example';
+    final bytes = [0, 0, 0, 16, 102, 116, 121, 112, 105, 115, 111, 109];
+    adapter.responses[url] = bytes;
+    adapter.contentTypes[url] = 'video/mp4';
+    await service.addTask(title: '直链', url: url);
+    await _waitFor(
+      () => [
+        DownloadStatus.completed,
+        DownloadStatus.failed,
+      ].contains(service.tasks.single.status),
+    );
+    final task = service.tasks.single;
+    expect(task.status, DownloadStatus.completed, reason: task.error);
+    expect(task.savePath, endsWith('.mp4'));
+    expect(await File(task.savePath).readAsBytes(), bytes);
+  });
+
+  test('重启后用自定义目录下载，保留原有任务的路径', () async {
+    await service.addTask(title: '旧任务', url: playlistUrl);
+    await _waitFor(
+      () => service.tasks.single.status == DownloadStatus.completed,
+    );
+    final oldPath = service.tasks.single.savePath;
+    final customPath = p.join(tempDir.path, 'new-downloads');
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'download_settings_v1',
+      jsonEncode({'directory': customPath}),
+    );
+    final reopened = DownloadService(
+      downloader: M3u8Downloader(dio: Dio()..httpClientAdapter = adapter),
+      baseDirectory: () async => tempDir,
+    );
+    addTearDown(reopened.dispose);
+    await reopened.init();
+    final task = await reopened.addTask(title: '新任务', url: playlistUrl);
+    await _waitFor(
+      () => reopened.tasks.every(
+        (item) => item.status == DownloadStatus.completed,
+      ),
+    );
+    expect(p.dirname(task.savePath), customPath);
+    expect(reopened.tasks.last.savePath, oldPath);
+  });
+
+  test('限速时显示收到的实时速度，关闭限速后任务可完成', () async {
+    const url = 'https://cdn.test/sample.mp4';
+    final bytes = <int>[
+      0,
+      0,
+      0,
+      16,
+      102,
+      116,
+      121,
+      112,
+      ...List.filled(16384, 1),
+    ];
+    adapter.responses[url] = bytes;
+    await service.saveSettings(
+      const DownloadSettings(limitBytesPerSecond: 4096),
+    );
+    await service.addTask(title: '限速', url: url);
+    await _waitFor(() => service.tasks.single.bytesPerSecond > 0);
+    expect(service.tasks.single.status, DownloadStatus.downloading);
+    expect(service.tasks.single.bytesPerSecond, lessThan(bytes.length));
+    await service.saveSettings(const DownloadSettings());
+    await _waitFor(
+      () => service.tasks.single.status == DownloadStatus.completed,
+    );
+    expect(service.tasks.single.bytesPerSecond, 0);
+  });
+
+  test('Windows 不允许删除时清除下载保留任务并显示错误', () async {
+    await service.addTask(title: '占用测试', url: playlistUrl);
+    await _waitFor(
+      () => service.tasks.single.status == DownloadStatus.completed,
+    );
+    final saved = service.tasks.single;
+    final unlock = _holdWindowsFile(saved.savePath);
+    try {
+      await service.clearCompleted();
+      expect(File(saved.savePath).existsSync(), isTrue);
+      expect(service.tasks.single.id, saved.id);
+      expect(service.tasks.single.error, contains('无法删除'));
+    } finally {
+      unlock();
+    }
+    await service.clearCompleted();
+    expect(service.tasks, isEmpty);
+  }, skip: !Platform.isWindows);
 
   test('删除任务会清理已下载文件', () async {
     await service.addTask(title: '删除测试', url: playlistUrl);

@@ -2,11 +2,30 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:banmaku/services/scraper/source_config.dart';
 
 void main() {
-  test('内置默认源：两个且默认启用', () {
+  test('内置默认源包含新增的三家片源', () {
     final configs = SourceConfig.defaults();
-    expect(configs.length, 2);
+    expect(configs.map((source) => source.id), [
+      'lziapi',
+      '360zy',
+      'modu',
+      'feifan',
+      'baofeng',
+    ]);
     expect(configs.every((c) => c.enabled), isTrue);
     expect(configs.first.baseUrl, contains('/api.php/provide/vod'));
+  });
+
+  test('补回默认源保留同地址自定义源及其开关', () {
+    const existing = SourceConfig(
+      id: 'custom_feifan',
+      name: '我的非凡',
+      baseUrl: 'https://api.ffzyapi.com/api.php/provide/vod',
+      enabled: false,
+    );
+    final result = SourceConfig.withMissingDefaults([existing]);
+    expect(result.length, SourceConfig.defaults().length);
+    expect(result.first, same(existing));
+    expect(result.any((source) => source.id == 'feifan'), isFalse);
   });
 
   test('JSON 序列化可往返', () {

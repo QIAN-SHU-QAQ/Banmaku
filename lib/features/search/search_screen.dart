@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:banmaku/shared/widgets/bangumi_image.dart';
 
 import '../../models/video_model.dart';
 import '../../providers/scraper_provider.dart';
@@ -80,7 +80,6 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         if (mounted) _performSearch(_submittedKeyword);
       });
     }
-    if (widget.catalogSearch) return;
     ref.listenManual(_searchNotifier, (_, notifier) {
       final query = _submittedKeyword;
       if (query.isEmpty) return;
@@ -186,16 +185,17 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     final searchState = ref.watch(_search);
     final colorScheme = Theme.of(context).colorScheme;
 
+    final groupedResults =
+        widget.allSources || searchState.usingPlaybackFallback;
     final groups =
-        widget.allSources
+        groupedResults
             ? groupPlaybackSearchResults(searchState.results)
             : const <String, List<VideoModel>>{};
     final results =
-        widget.allSources
+        groupedResults
             ? groups.values.map((versions) => versions.first).toList()
             : searchState.results;
-    final filters =
-        widget.allSources ? const <String>[] : _extractGenres(results);
+    final filters = groupedResults ? const <String>[] : _extractGenres(results);
     if (_resultFilter != null && !filters.contains(_resultFilter)) {
       _resultFilter = null;
     }
@@ -345,7 +345,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                       ),
                     ),
                     Text(
-                      '共 ${filtered.length} ${widget.allSources ? '部作品' : '条'}',
+                      '共 ${filtered.length} ${groupedResults ? '部作品' : '条'}',
                       style: TextStyle(
                         fontSize: 12,
                         color: colorScheme.onSurfaceVariant,
@@ -366,14 +366,20 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
               ),
             ],
 
-            if (searchState.failedSources.isNotEmpty)
+            if (searchState.localCatalogDate != null ||
+                searchState.usingPlaybackFallback ||
+                searchState.failedSources.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Row(
                   children: [
                     Expanded(
                       child: Text(
-                        '查询失败：${searchState.failedSources.join('、')}',
+                        searchState.usingPlaybackFallback
+                            ? '作品库暂时无法访问，已改用片源搜索。'
+                            : searchState.localCatalogDate != null
+                            ? '本地作品库 · ${searchState.localCatalogDate}'
+                            : '查询失败：${searchState.failedSources.join('、')}',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.bodySmall,
@@ -381,12 +387,42 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     ),
                     TextButton(
                       onPressed: () => _performSearch(_submittedKeyword),
-                      child: const Text('重新查询'),
+                      child: Text(
+                        searchState.localCatalogDate != null
+                            ? '重试在线作品库'
+                            : searchState.usingPlaybackFallback
+                            ? '重试作品库'
+                            : '重新查询',
+                      ),
                     ),
                   ],
                 ),
               ),
 
+            if (searchState.sourceProgress.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 6,
+                ),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    searchState.sourceProgress
+                        .map(
+                          (source) =>
+                              '${source.source.name} · ${switch (source.status) {
+                                SearchSourceStatus.loading => '查询中',
+                                SearchSourceStatus.success => '已返回',
+                                SearchSourceStatus.empty => '无结果',
+                                SearchSourceStatus.failure => '失败',
+                              }}',
+                        )
+                        .join('   '),
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+              ),
             Expanded(
               child:
                   searchState.isLoading && searchState.results.isEmpty
@@ -396,7 +432,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                       : searchState.error != null
                       ? _buildError(context, searchState.error!)
                       : searchState.keyword.isNotEmpty
-                      ? _buildNoResults(context, searchState.keyword)
+                      ? _buildNoResults(
+                        context,
+                        searchState.keyword,
+                        usingPlaybackFallback:
+                            searchState.usingPlaybackFallback,
+                      )
                       : _buildSearchSuggestions(context),
             ),
             if (searchState.isLoading && searchState.results.isNotEmpty)
@@ -407,7 +448,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                 onPressed: ref.read(_searchNotifier).loadMore,
                 child: const Text('加载更多失败，重试'),
               )
-            else if (widget.allSources &&
+            else if ((groupedResults || searchState.localCatalogDate != null) &&
                 searchState.hasMore &&
                 searchState.results.isNotEmpty)
               TextButton(
@@ -432,11 +473,18 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         results.where((video) => video.id == selection?.id).firstOrNull;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final canPreview = !widget.allSources && constraints.maxWidth >= 1120;
+        final canPreview =
+            !widget.catalogSearch &&
+            !widget.allSources &&
+            constraints.maxWidth >= 1120;
         void open(VideoModel video) {
           final versions = groups[video.id];
           if (versions != null) {
-            _choosePlaybackSource(versions);
+            if (_isSourceRecovery) {
+              _choosePlaybackSource(versions);
+            } else {
+              _openDetails(video, versions: versions);
+            }
           } else {
             _openResult(video, canPreview: canPreview);
           }
@@ -470,6 +518,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     context,
                     results,
                     canPreview: canPreview,
+                    local: state.localCatalogDate != null,
                     onOpen: open,
                   )
                   : _buildResultList(
@@ -524,21 +573,25 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   }
 
   void _openPreviewTarget(VideoModel video) {
-    if (widget.catalogSearch) {
-      openSourceSearch(context, video.title, fromCatalog: true);
-    } else {
-      _openDetails(video);
-    }
+    _openDetails(video);
   }
 
-  void _openDetails(VideoModel video, {bool play = false}) {
+  void _openDetails(
+    VideoModel video, {
+    bool play = false,
+    List<VideoModel>? versions,
+  }) {
     final path = '/detail/${Uri.encodeComponent(video.id)}';
     final query =
         _isSourceRecovery ? '?chooseEpisode=1' : (play ? '?play=1' : '');
-    context.push('$path$query');
+    context.push('$path$query', extra: versions);
   }
 
-  Widget _buildNoResults(BuildContext context, String keyword) {
+  Widget _buildNoResults(
+    BuildContext context,
+    String keyword, {
+    required bool usingPlaybackFallback,
+  }) {
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -554,13 +607,21 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             const Text('未找到相关动漫'),
             const SizedBox(height: 8),
             Text(
-              widget.catalogSearch
+              widget.catalogSearch && !usingPlaybackFallback
                   ? '作品库没有找到“$keyword”。可以试试别名、原名，或按片源搜索。'
-                  : widget.allSources
+                  : widget.allSources || usingPlaybackFallback
                   ? '已响应的片源未找到“$keyword”的剧集地址。可以试试其他名称。'
                   : '当前片源未找到“$keyword”。可以切换片源，或试试其他名称。',
               textAlign: TextAlign.center,
             ),
+            if (widget.catalogSearch && !usingPlaybackFallback) ...[
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed:
+                    () => openSourceSearch(context, keyword, fromCatalog: true),
+                child: const Text('搜索片源'),
+              ),
+            ],
           ],
         ),
       ),
@@ -571,6 +632,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     BuildContext context,
     List<VideoModel> results, {
     required bool canPreview,
+    required bool local,
     required ValueChanged<VideoModel> onOpen,
   }) {
     final active = ref.watch(activeSourceConfigProvider);
@@ -580,20 +642,32 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             key: PageStorageKey(('search-grid', _queryRevision)),
             primary: false,
             padding: const EdgeInsets.all(16),
-            gridDelegate: posterGridDelegate(
-              context,
-              constraints.maxWidth - 32,
-              maxTileWidth: 180,
-              spacing: 16,
-            ),
+            gridDelegate:
+                local
+                    ? localCatalogGridDelegate(context)
+                    : posterGridDelegate(
+                      context,
+                      constraints.maxWidth - 32,
+                      maxTileWidth: 180,
+                      spacing: 16,
+                    ),
             itemCount: results.length,
             itemBuilder: (context, index) {
               final video = results[index];
+              if (local) {
+                return LocalCatalogCard(
+                  key: ValueKey(video.id),
+                  work: video,
+                  onOpen: () => onOpen(video),
+                );
+              }
               return PosterCard(
                 key: ValueKey((video.id, index)),
                 video: video,
                 showSource:
-                    !widget.allSources && isFromOtherSource(video, active),
+                    !widget.catalogSearch &&
+                    !widget.allSources &&
+                    isFromOtherSource(video, active),
                 previewsOnEnter: canPreview,
                 selected: canPreview && _selectedId == video.id,
                 onTap: () => onOpen(video),
@@ -629,7 +703,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             final cover = video.cover;
             final selected = canPreview && _selectedId == video.id;
             final showSource =
-                !widget.allSources && isFromOtherSource(video, active);
+                !widget.catalogSearch &&
+                !widget.allSources &&
+                isFromOtherSource(video, active);
             return Card(
               color: selected ? colorScheme.primaryContainer : null,
               child: Semantics(
@@ -651,7 +727,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                           clipBehavior: Clip.antiAlias,
                           child:
                               cover != null && cover.isNotEmpty
-                                  ? CachedNetworkImage(
+                                  ? BangumiImage(
                                     imageUrl:
                                         cover.startsWith('http')
                                             ? cover
@@ -851,7 +927,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           ),
           const SizedBox(height: 8),
           Text(
-            widget.catalogSearch ? '作品库暂时无法访问。' : error,
+            widget.catalogSearch ? '作品库暂时无法访问。$error' : error,
             style: TextStyle(
               color: colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
             ),
