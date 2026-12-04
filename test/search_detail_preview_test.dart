@@ -16,11 +16,27 @@ import 'package:banmaku/providers/home_provider.dart';
 import 'package:banmaku/providers/scraper_provider.dart';
 import 'package:banmaku/providers/search_provider.dart';
 import 'package:banmaku/services/database_service.dart';
+import 'package:banmaku/services/catalog_cache.dart';
 import 'package:banmaku/services/bangumi_api.dart';
 import 'package:banmaku/shared/widgets/poster_card.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'fakes.dart';
+
+class _NoCatalogCache extends CatalogCache {
+  @override
+  Future<CachedCatalogPage?> read(String category, {int page = 1}) async =>
+      null;
+  @override
+  Future<void> save(
+    String category,
+    List<VideoModel> videos,
+    DateTime fetchedAt, {
+    int page = 1,
+    String origin = 'bangumi',
+    String? snapshotDate,
+  }) async {}
+}
 
 final _seasonOne = VideoModel(
   id: '11',
@@ -39,10 +55,16 @@ final _seasonTwo = VideoModel(
 
 class _CatalogFixture extends BangumiApi {
   final queries = <String>[];
+  bool unavailable = false;
+
+  @override
+  Future<BangumiLookupResult> lookup(String title, {int? subjectId}) async =>
+      const BangumiLookupResult.noMatch();
 
   @override
   Future<List<VideoModel>> searchCatalog(String keyword, {int page = 1}) async {
     queries.add(keyword);
+    if (unavailable) throw TimeoutException('Bangumi 不可达');
     return [
       VideoModel(
         id: 'bangumi:123',
@@ -92,7 +114,13 @@ class _PlaybackProbeAdapter implements HttpClientAdapter {
       ),
       '/video/segment.ts' => _mediaResponse(options),
       '/segment.ts' when secondSourceRecovered => _mediaResponse(options),
-      '/segment.ts' => ResponseBody.fromString('access denied', 200),
+      '/segment.ts' => ResponseBody.fromBytes(
+        [0, 0, 0],
+        206,
+        headers: {
+          Headers.contentTypeHeader: ['video/mp2t'],
+        },
+      ),
       _ => ResponseBody.fromString('<html>错误页面</html>', 200),
     };
   }
@@ -100,7 +128,7 @@ class _PlaybackProbeAdapter implements HttpClientAdapter {
   ResponseBody _mediaResponse(RequestOptions options) {
     expect(options.headers['range'], 'bytes=0-1023');
     return ResponseBody.fromBytes(
-      [0x47, 0x00, 0x00, 0x10],
+      List<int>.generate(376, (i) => i % 188 == 0 ? 0x47 : 0),
       206,
       headers: {
         Headers.contentTypeHeader: ['video/mp2t'],
@@ -392,7 +420,75 @@ void main() {
     expect(find.text('详情 modu:4 chooseEpisode=1'), findsOneWidget);
   });
 
-  testWidgets('默认搜索资料库，选中作品后才向片源查找版本', (tester) async {
+  testWidgets('作品库不可达时，搜索页按作品合并片源并保留就地选源', (tester) async {
+    final catalog = _CatalogFixture()..unavailable = true;
+    final requestedPages = <int>[];
+    final first = _seasonOne.copyWith(title: '进击的巨人');
+    final second = first.copyWith(id: 'alt:11', source: '备用源');
+    Object? detailExtra;
+    final router = GoRouter(
+      routes: [
+        GoRoute(
+          path: '/',
+          builder:
+              (_, _) => const SearchScreen(
+                catalogSearch: true,
+                initialKeyword: '进击的巨人',
+              ),
+        ),
+        GoRoute(
+          path: '/detail/:id',
+          builder: (_, state) {
+            detailExtra = state.extra;
+            return const Scaffold(body: Text('打开作品详情'));
+          },
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          bangumiApiProvider.overrideWithValue(catalog),
+          localCatalogLoaderProvider.overrideWithValue(
+            () async => throw StateError('测试场景中本地作品库也不可用'),
+          ),
+          playbackSearchPageLoaderProvider.overrideWithValue((
+            keyword, {
+            page = 1,
+          }) async {
+            expect(keyword, '进击的巨人');
+            requestedPages.add(page);
+            return SearchPage(page == 1 ? [first, second] : []);
+          }),
+        ],
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('作品库暂时无法访问，已改用片源搜索。'), findsOneWidget);
+    final work = find.widgetWithText(PosterCard, '进击的巨人');
+    expect(work, findsOneWidget);
+    expect(tester.widget<PosterCard>(work).showSource, isFalse);
+    await tester.tap(find.text('加载更多作品'));
+    await tester.pumpAndSettle();
+    expect(requestedPages, [1, 2]);
+    expect(catalog.queries, ['进击的巨人']);
+    await tester.tap(work);
+    await tester.pumpAndSettle();
+    expect(find.text('打开作品详情'), findsOneWidget);
+    expect(detailExtra, [first, second]);
+    router.pop();
+    await tester.pumpAndSettle();
+    catalog.unavailable = false;
+    await tester.tap(find.text('重试作品库'));
+    await tester.pumpAndSettle();
+    expect(find.text('资料库作品 第二季'), findsOneWidget);
+    expect(find.text('重试作品库'), findsNothing);
+    expect(requestedPages, [1, 2]);
+  });
+
+  testWidgets('作品搜索直达详情并自动在详情内查找片源', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(1280, 800);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -409,6 +505,7 @@ void main() {
                 SearchPage(await playback.search(keyword, page: page)),
           ),
           discoveryPageLoaderProvider.overrideWithValue(emptyDiscoveryPage),
+          catalogCacheProvider.overrideWithValue(_NoCatalogCache()),
         ],
         child: const BanmakuApp(),
       ),
@@ -425,19 +522,75 @@ void main() {
 
     await tester.tap(find.text('资料库作品 第二季'));
     await tester.pumpAndSettle();
-    final previewDescription = find.descendant(
-      of: find.byType(SearchResultPreview),
-      matching: find.text('来自资料库的简介'),
-    );
-    expect(previewDescription, findsOneWidget);
-    await tester.tap(find.text('查找片源'));
-    await tester.pumpAndSettle();
-    expect(find.text('全部已启用片源'), findsOneWidget);
+    expect(find.text('作品详情'), findsOneWidget);
+    expect(find.text('来自资料库的简介'), findsOneWidget);
+    expect(find.text('查找片源'), findsNothing);
     expect(playback.queries, ['资料库作品第二季']);
-    expect(find.text('未找到相关动漫'), findsOneWidget);
+    expect(find.text('没有找到匹配该作品的播放源'), findsOneWidget);
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
-    expect(previewDescription, findsOneWidget);
+    expect(find.text('资料库作品 第二季'), findsOneWidget);
+  });
+
+  testWidgets('详情内切换匹配版本，排除其他季和剧场版', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 800);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    VideoModel version(
+      String id,
+      String source,
+      String title,
+      String episode,
+    ) => VideoModel(
+      id: id,
+      source: source,
+      title: title,
+      episodes: [
+        EpisodeModel(
+          id: 'ep1',
+          title: episode,
+          url: 'https://example.test/ep1',
+        ),
+      ],
+    );
+    final catalog = _CatalogFixture();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          bangumiApiProvider.overrideWithValue(catalog),
+          discoveryPageLoaderProvider.overrideWithValue(emptyDiscoveryPage),
+          catalogCacheProvider.overrideWithValue(_NoCatalogCache()),
+          playbackSearchPageLoaderProvider.overrideWithValue(
+            (keyword, {page = 1}) async => SearchPage([
+              version('s1:1', '第一季源', '资料库作品 第一季', '错误季度'),
+              version('film:2', '剧场版源', '资料库作品 剧场版', '错误剧场版'),
+              version('s2:3', '甲源', '资料库作品第2季', '甲站 第01集'),
+              version('s2:4', '乙源', '资料库作品 Season 2', '乙站 第01集'),
+            ]),
+          ),
+        ],
+        child: const BanmakuApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('搜索作品'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '资料库作品');
+    await tester.tap(find.widgetWithText(TextButton, '搜索'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('资料库作品 第二季'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('作品详情'), findsOneWidget);
+    expect(find.text('甲站 第01集'), findsOneWidget);
+    expect(find.text('第一季源'), findsNothing);
+    expect(find.text('剧场版源'), findsNothing);
+    await tester.tap(find.text('乙源'));
+    await tester.pumpAndSettle();
+    expect(find.text('甲站 第01集'), findsNothing);
+    expect(find.text('乙站 第01集'), findsOneWidget);
+    expect(find.text('来自资料库的简介'), findsOneWidget);
   });
 
   testWidgets('只读取选中季的详情，迟到结果不会覆盖另一个季度', (tester) async {

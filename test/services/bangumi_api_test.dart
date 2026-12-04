@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:banmaku/services/bangumi_api.dart';
+import 'package:banmaku/models/discovery_query.dart';
 
 class _FakeAdapter implements HttpClientAdapter {
   _FakeAdapter(this.responses);
@@ -82,6 +83,152 @@ BangumiApi _api(_FakeAdapter adapter) {
 }
 
 void main() {
+  test(
+    'discovery filters dates before popularity sorting and requests one combined page',
+    () async {
+      final adapter = _FakeAdapter({
+        '/v0/search/subjects': (
+          200,
+          {
+            'data': [
+              {'id': 1, 'type': 2, 'name': 'old', 'date': '2011-01-01'},
+              {
+                'id': 2,
+                'type': 2,
+                'name': 'season',
+                'date': '2026-10-02',
+                'collection': {'collect': 500, 'doing': 50},
+                'rating': {'score': 8, 'total': 100},
+              },
+              {'id': 3, 'type': 2, 'name': 'future', 'date': '2026-12-03'},
+              {'id': 4, 'type': 2, 'name': 'partial', 'date': '2026-10'},
+              {'id': 5, 'type': 2, 'name': 'impossible', 'date': '2026-11-31'},
+            ],
+          },
+        ),
+      });
+      final query = DiscoveryQuery(
+        section: DiscoverySection.seasonal,
+        now: DateTime(2026, 12, 2),
+      );
+      final works = await _api(adapter).browseCatalog(query.cacheKey);
+      expect(works.map((work) => work.id), ['bangumi:2']);
+      expect(works.single.airDate, DateTime(2026, 10, 2));
+      expect(works.single.collectionCount, 550);
+      expect(works.single.ratingCount, 100);
+      final request = adapter.requestOptions.single;
+      expect(request.data['sort'], 'heat');
+      expect(request.data['filter']['air_date'], [
+        '>=2026-10-01',
+        '<=2026-12-02',
+      ]);
+    },
+  );
+  test(
+    'uninjected origin uses mirror first and sends no account headers',
+    () async {
+      final mirror = _FakeAdapter({
+        '/v0/search/subjects': (200, {'data': []}),
+      });
+      final api = BangumiApi(mirrorDio: Dio()..httpClientAdapter = mirror);
+      expect(await api.searchCatalog('新安装'), isEmpty);
+      expect(mirror.requests, ['/v0/search/subjects']);
+      final headers = mirror.requestOptions.single.headers;
+      expect(
+        headers.keys.map((key) => key.toLowerCase()),
+        isNot(contains('authorization')),
+      );
+      expect(
+        headers.keys.map((key) => key.toLowerCase()),
+        isNot(contains('cookie')),
+      );
+    },
+  );
+
+  test(
+    'request scope cancels before dispatch and can manually reprobe failed nodes',
+    () async {
+      const path = '/v0/search/subjects';
+      final origin = _FakeAdapter({path: (503, null)});
+      final mirror = _FakeAdapter({path: (503, null)});
+      final api = BangumiApi(
+        dio: Dio()..httpClientAdapter = origin,
+        mirrorDio: Dio()..httpClientAdapter = mirror,
+      );
+      final cancel = CancelToken()..cancel();
+      await expectLater(
+        api.withRequestOptions(
+          () => api.searchCatalog('取消'),
+          cancelToken: cancel,
+        ),
+        throwsA(isA<DioException>()),
+      );
+      expect(origin.requests, isEmpty);
+      await expectLater(api.searchCatalog('失败'), throwsA(isA<DioException>()));
+      expect(origin.requests, [path]);
+      origin.responses[path] = (200, {'data': []});
+      expect(
+        await api.withRequestOptions(
+          () => api.searchCatalog('手动重试'),
+          retryUnhealthy: true,
+        ),
+        isEmpty,
+      );
+      expect(origin.requests, [path, path]);
+    },
+  );
+
+  test('原站故障时镜像接管作品搜索和角色资料', () async {
+    const search = '/v0/search/subjects';
+    const subject = '/v0/subjects/1424';
+    final origin = _FakeAdapter({search: (503, null)});
+    final mirror = _FakeAdapter({
+      search: (
+        200,
+        {
+          'data': [
+            {
+              'id': 1424,
+              'name_cn': '轻音少女',
+              'type': 2,
+              'images': {
+                'common': 'https://bgmimg.anibt.net/pic/cover/l/1424.jpg',
+              },
+            },
+          ],
+        },
+      ),
+      subject: (200, _subjectResponse(1424)),
+      '$subject/characters': (200, []),
+    });
+    final api = BangumiApi(
+      dio: Dio()..httpClientAdapter = origin,
+      mirrorDio: Dio()..httpClientAdapter = mirror,
+    );
+    final work = (await api.searchCatalog('轻音少女', page: 2)).single;
+    expect(work.id, 'bangumi:1424');
+    expect(Uri.parse(work.cover!).host, 'bgmimg.anibt.net');
+    expect(mirror.requestOptions.first.uri.queryParameters['offset'], '20');
+    expect(mirror.requestOptions.first.method, 'POST');
+    expect((await api.lookup(work.title, subjectId: 1424)).info?.score, 8.6);
+    expect(origin.requests, [search]);
+    expect(mirror.requests, [search, subject, '$subject/characters']);
+  });
+
+  test('原站返回有效空页时保留空页，镜像不重复接收搜索词', () async {
+    const search = '/v0/search/subjects';
+    final origin = _FakeAdapter({
+      search: (200, {'data': []}),
+    });
+    final mirror = _FakeAdapter({});
+    final api = BangumiApi(
+      dio: Dio()..httpClientAdapter = origin,
+      mirrorDio: Dio()..httpClientAdapter = mirror,
+    );
+    expect(await api.searchCatalog('没有匹配'), isEmpty);
+    expect(mirror.requests, isEmpty);
+  });
+
   test('发现页用两种地区标签分页，全部合并时去除重复作品', () async {
     final adapter = _FakeAdapter({
       '/v0/search/subjects': (
@@ -105,13 +252,13 @@ void main() {
       ]),
     );
     for (final request in adapter.requestOptions) {
-      expect(request.uri.queryParameters, {'limit': '12', 'offset': '12'});
+      expect(request.uri.queryParameters, {'limit': '10', 'offset': '10'});
       expect(request.data, containsPair('keyword', ''));
       expect(request.data, containsPair('sort', 'heat'));
     }
     await api.browseCatalog('日本动漫', page: 3);
     final japanese = adapter.requestOptions.last;
-    expect(japanese.uri.queryParameters, {'limit': '24', 'offset': '48'});
+    expect(japanese.uri.queryParameters, {'limit': '20', 'offset': '40'});
     expect(japanese.data['filter']['tag'], ['日本']);
   });
 
@@ -150,7 +297,7 @@ void main() {
     expect(works.first.episodes, isNull);
     expect(works.last.title, '異世界のんびり農家');
     final request = adapter.requestOptions.single;
-    expect(request.uri.queryParameters, {'limit': '24', 'offset': '24'});
+    expect(request.uri.queryParameters, {'limit': '20', 'offset': '20'});
     expect(request.data, {
       'keyword': '异世界悠闲农家',
       'sort': 'match',

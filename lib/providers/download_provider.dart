@@ -36,12 +36,18 @@ class DownloadTasksNotifier extends StateNotifier<List<DownloadTask>> {
     required String url,
     String? videoId,
     String? cover,
+    String? videoTitle,
+    String? episodeTitle,
+    int? episodeIndex,
   }) {
     return _service.addTask(
       title: title,
       url: url,
       videoId: videoId,
       cover: cover,
+      videoTitle: videoTitle,
+      episodeTitle: episodeTitle,
+      episodeIndex: episodeIndex,
     );
   }
 
@@ -52,6 +58,7 @@ class DownloadTasksNotifier extends StateNotifier<List<DownloadTask>> {
   Future<void> remove(String id) => _service.removeTask(id);
 
   Future<void> clearCompleted() => _service.clearCompleted();
+  void refreshLocalFiles() => _service.refreshLocalFiles();
 
   @override
   void dispose() {

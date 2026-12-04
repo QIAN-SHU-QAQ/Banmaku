@@ -33,21 +33,33 @@ extension NovaSemanticColorsContext on BuildContext {
 class AppTheme {
   static const seedColor = Color(0xFF51428D);
   static const _iris = Color(0xFFC8BCFF);
-  static ThemeData get light => _build(Brightness.light);
-  static ThemeData get dark => _build(Brightness.dark);
+  static ThemeData get light => withAccent(Brightness.light);
+  static ThemeData get dark => withAccent(Brightness.dark);
 
-  static ThemeData _build(Brightness brightness) {
+  static ThemeData withAccent(
+    Brightness brightness, [
+    Color accent = seedColor,
+  ]) {
     final dark = brightness == Brightness.dark;
-    final colors = ColorScheme.fromSeed(
-      seedColor: seedColor,
+    final palette = ColorScheme.fromSeed(
+      seedColor: accent,
       brightness: brightness,
-    ).copyWith(
-      primary: dark ? _iris : seedColor,
-      onPrimary: dark ? const Color(0xFF282043) : Colors.white,
+    );
+    final original = accent == seedColor;
+    final colors = palette.copyWith(
+      primary: original ? (dark ? _iris : seedColor) : palette.primary,
+      onPrimary:
+          original
+              ? (dark ? const Color(0xFF282043) : Colors.white)
+              : palette.onPrimary,
       primaryContainer:
-          dark ? const Color(0xFF372D52) : const Color(0xFFEBE4FF),
+          original
+              ? (dark ? const Color(0xFF372D52) : const Color(0xFFEBE4FF))
+              : palette.primaryContainer,
       onPrimaryContainer:
-          dark ? const Color(0xFFE6DEFF) : const Color(0xFF392C6A),
+          original
+              ? (dark ? const Color(0xFFE6DEFF) : const Color(0xFF392C6A))
+              : palette.onPrimaryContainer,
       secondaryContainer:
           dark ? const Color(0xFF312B3D) : const Color(0xFFF0E9F5),
       onSecondaryContainer:

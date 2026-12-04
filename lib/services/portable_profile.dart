@@ -90,8 +90,16 @@ class PortableProfile {
 
 bool isPortableDownloadName(String name) =>
     !RegExp(r'[\\/:*?"<>|\x00-\x1f]').hasMatch(name) &&
-    name.toLowerCase().endsWith('.ts') &&
-    name.length > 3;
+    const {
+      '.ts',
+      '.mp4',
+      '.mkv',
+      '.webm',
+      '.mov',
+      '.m4v',
+      '.avi',
+      '.flv',
+    }.contains(p.extension(name).toLowerCase());
 
 /// Keeps the same JSON representation as Windows SharedPreferences. The main
 /// process remains the only writer, including writes received via PrefsBridge.

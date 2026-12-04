@@ -95,6 +95,10 @@ jobs:
         run: |
           ./scripts/package-portable.ps1 -Version $env:BANMAKU_PACKAGE_VERSION -IncludeInstaller
 
+      - name: Installer integrity regression
+        shell: pwsh
+        run: ./scripts/test-installer-integrity.ps1
+
       - name: Show package result
         shell: pwsh
         run: |

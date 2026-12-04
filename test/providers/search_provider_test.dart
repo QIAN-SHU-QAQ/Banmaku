@@ -23,6 +23,43 @@ class ControlledScraper extends FakeScraper {
 }
 
 void main() {
+  test('本地作品搜索保留 Bangumi 条目，翻页不混用恢复后的在线结果', () async {
+    var online = false;
+    final onlinePages = <int>[];
+    final localPages = <int>[];
+    final notifier = SearchNotifier.withPages(
+      (keyword, {page = 1}) async {
+        onlinePages.add(page);
+        if (!online) throw StateError('在线作品库不可用');
+        return SearchPage([VideoModel(id: 'bangumi:3', title: '在线作品')]);
+      },
+      localCatalog: (keyword, {page = 1}) async {
+        localPages.add(page);
+        return SearchPage([
+          VideoModel(id: 'bangumi:$page', title: '本地作品 $page'),
+        ], localCatalogDate: '2026-11-24');
+      },
+      playbackFallback: (keyword, {page = 1}) async {
+        fail('本地作品搜索成功时无需查片源');
+      },
+    );
+    addTearDown(notifier.dispose);
+    await notifier.search('作品');
+    expect(notifier.state.localCatalogDate, '2026-11-24');
+    expect(notifier.state.usingPlaybackFallback, isFalse);
+    online = true;
+    await notifier.loadMore();
+    expect(onlinePages, [1]);
+    expect(localPages, [1, 2]);
+    expect(notifier.state.results.map((work) => work.id), [
+      'bangumi:1',
+      'bangumi:2',
+    ]);
+    await notifier.search('作品');
+    expect(notifier.state.localCatalogDate, isNull);
+    expect(notifier.state.results.single.id, 'bangumi:3');
+  });
+
   test('latest search wins when an older response arrives last', () async {
     final scraper = ControlledScraper();
     final notifier = SearchNotifier(scraper);

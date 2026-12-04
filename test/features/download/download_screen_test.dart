@@ -1,6 +1,10 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:banmaku/features/download/download_screen.dart';
 import 'package:banmaku/providers/download_provider.dart';
 import 'package:banmaku/services/download_service.dart';
@@ -133,5 +137,81 @@ void main() {
     await tester.pumpAndSettle();
     expect(service.actions, ['remove:a2', 'clear']);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('本地播放按原集号传递现有文件，跳过缺集和另一片源', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'local_playback_position_v1.a3': 15,
+    });
+    final directory = Directory.systemTemp.createTempSync('banmaku_playlist_');
+    addTearDown(() => directory.deleteSync(recursive: true));
+
+    DownloadTask episode(
+      String id,
+      int number, {
+      String videoId = 'a',
+      bool exists = true,
+    }) {
+      final file = File('${directory.path}/$id.ts');
+      if (exists) file.writeAsBytesSync([1]);
+      return DownloadTask(
+        id: id,
+        title: '作品 A - 第 $number 集',
+        url: 'https://example.test/$id',
+        videoId: videoId,
+        savePath: file.path,
+        status: DownloadStatus.completed,
+        createdAt: DateTime(2026),
+      );
+    }
+
+    service.tasks
+      ..clear()
+      ..addAll([
+        episode('a5', 5),
+        episode('a3', 3),
+        episode('a2', 2, exists: false),
+        episode('a1', 1),
+        episode('b2', 2, videoId: 'b'),
+      ]);
+    Map<String, dynamic>? launch;
+    final router = GoRouter(
+      routes: [
+        GoRoute(path: '/', builder: (_, _) => const DownloadScreen()),
+        GoRoute(
+          path: '/player',
+          builder: (_, state) {
+            launch = state.extra as Map<String, dynamic>;
+            return const Scaffold(body: Text('已进入播放器'));
+          },
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    tester.view.physicalSize = const Size(1120, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [downloadServiceProvider.overrideWithValue(service)],
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.byTooltip('播放本地文件').at(1));
+      for (var attempt = 0; attempt < 50 && !router.canPop(); attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('已进入播放器'), findsOneWidget);
+    final playlist = launch!['episodes'] as List<Map<String, String>>;
+    expect(playlist.map((ep) => ep['id']), ['a1', 'a3', 'a5']);
+    expect(playlist.map((ep) => ep['title']), ['第 1 集', '第 3 集', '第 5 集']);
+    expect(launch!['currentIndex'], 1);
+    expect(launch!['startAt'], 15);
+    expect(launch!['isLocalFile'], isTrue);
   });
 }

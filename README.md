@@ -1,247 +1,83 @@
 # Banmaku
 
-Banmaku 是用 Flutter 和 media_kit 编写的 Windows 动漫聚合播放器。可以从 Bangumi 作品库发现和搜索动画，按作品查找片源、选集播放，也能收藏作品并从观看历史接着看。
+Banmaku 是使用 Flutter 和 media_kit 构建的 Windows 动漫聚合播放器。浏览作品、选择片源、在线或离线观看，在同一个窗口中完成。
 
-**Windows x64 下载 · 1.0.0** [便携安装包（EXE）](https://github.com/QIAN-SHU-QAQ/Banmaku/releases/download/v1.0.0/Banmaku-1.0.0-windows-x64-portable.exe) · [ZIP 解压版](https://github.com/QIAN-SHU-QAQ/Banmaku/releases/download/v1.0.0/Banmaku-1.0.0-windows-x64.zip) · [发布说明与 SHA-256 校验文件](https://github.com/QIAN-SHU-QAQ/Banmaku/releases/latest)
+**Windows x64 · 1.1.0**
 
-<details>
-<summary>查看早期版本界面（2026-10-30）</summary>
+[下载便携安装包 EXE](https://github.com/QIAN-SHU-QAQ/Banmaku/releases/download/v1.1.0/Banmaku-1.1.0-windows-x64-portable.exe) · [下载 ZIP](https://github.com/QIAN-SHU-QAQ/Banmaku/releases/download/v1.1.0/Banmaku-1.1.0-windows-x64.zip) · [更新报告与 SHA-256](https://github.com/QIAN-SHU-QAQ/Banmaku/releases/tag/v1.1.0)
 
-![早期版本的深色发现页](screenshots/home_dark.png)
+[1.1.0 更新报告](docs/releases/1.1.0.md) · [安装与使用](docs/preview-usage.md) · [开发报告](开发报告.md) · [问题反馈](https://github.com/QIAN-SHU-QAQ/Banmaku/issues)
 
-![早期版本的浅色发现页](screenshots/home_light.png)
+## 1.1.0 新增内容
 
-</details>
+- **同窗口播放。** 从作品详情、观看历史或下载进入播放器，返回时恢复原页面。选集栏可以收起，音量支持视频区滚轮调节和 0–200% 范围，取消静音恢复原音量。
+- **作品发现与详情。** 当季、近期、经典分组，地区筛选，轮换推荐和继续观看。点击作品直接进入详情，在同一页选择播放源；角色图片与制作资料采用新的排版。
+- **作品与图片服务回退。** 公开资料镜像、Bangumi 原站、自定义 HTTPS 服务、磁盘缓存及随包离线目录配合使用；不要求用户必须开启代理。片源视频仍取决于相应站点和当前网络是否可达。
+- **GPU 超分。** 提供 Anime4K 轻量、ArtCNN 标准与模糊修复三档，以及输出分辨率上限、最大倍率、锐化和减轻色带设置。播放器显示渲染器、实际输入/输出尺寸及着色器输出阶段耗时；条件不足或验证失败时恢复原画。
+- **本地追番。** 收藏时选择观看状态，按状态筛选和排序；时间表可以确认对应季度和集号，首页显示已关联的在看更新。
+- **下载与本地选集。** 下载设置支持目录、任务并发和限速，任务显示速度。HLS 优先选择可用高清变体；同作品同版本已完成且文件存在的剧集可在本地播放器中切换。
+- **源管理与更新提示。** 默认片源扩展为五个，支持逐源返回、启停、自定义源和 HTTPS JSON 订阅；启动时检查新正式版，也可在设置中手动检查。主题支持多种配色。
 
-[Windows 安装](#windows-安装) · [版本说明](docs/preview-notes.md) · [从源码运行](#从源码运行) · [开发报告](开发报告.md) · [Preview 2 验收](#preview-2-验收) · [反馈问题](https://github.com/QIAN-SHU-QAQ/Banmaku/issues)
+## 安装与升级
 
-## Preview 2 验收
+**便携安装包 EXE（推荐）**：下载并核对同名 `.sha256`，双击后选择可写目录。可勾选创建当前用户桌面快捷方式。程序位于 `app\Banmaku.exe`，历史、收藏、设置和下载保存在同级 `UserData`。升级时先退出 Banmaku，再选择原目录；升级保留 `UserData`，上一版程序保存在 `app.previous`。
 
-验收使用 GitHub Actions 从 PR #18 提交 `d616898` 构建的 `Banmaku-1.0.0-preview.2-windows-x64.zip`。当时发布的 ZIP 与验收包的 SHA-256 一致。[Windows 构建与打包](https://github.com/QIAN-SHU-QAQ/Banmaku/actions/runs/45181182911)
+**ZIP**：解压到新目录，运行 `Banmaku.exe`，保留 DLL 和 `data/`。ZIP 使用 `%APPDATA%\Banmaku\Banmaku` 中的当前用户配置；若需要数据随文件夹移动，使用便携安装包。
 
-| 场景 | 实测结果 |
-| --- | --- |
-| 干净 Windows 11 x64 | 安装 Microsoft VC++ x64 运行库后，便携版从含中文和空格的路径启动。旧版历史、收藏、设置、下载记录及已下载文件均保留。 |
-| 续播与片源故障 | 受控 HLS 样本从历史页恢复第 2 集。原片源返回 HTTP 503 时保留原进度，部分片源失效时可继续选用有结果的片源。 |
-| 下载重启续传 | 暂停在 4/6 分片后退出。重新打开后同一任务保持 66.7%，继续时校验并复用 4 片，只补下剩余 2 片。成品 SHA-256 与原始分片按顺序拼接的结果一致。 |
-| 离线播放 | 在沙盒禁止外部联网、测试片源返回 HTTP 503 时，从下载页播放本地文件，并定位到 0:33 和 0:54。 |
-| 开发机在线样本 | 《雾山五行》第 2 集从约 36 秒续播，《轻音少女》第二季第 1 集通过魔都资源播放并保存约 33 秒进度。 |
+两种下载均随包提供所需的 VC++ DLL，目前验收覆盖 Windows 11 x64，安装包未签名。安装和媒体运行不要求管理员权限。不要直接混合覆盖两种发行目录。[详细使用说明](docs/preview-usage.md)
 
-337 项 Flutter 测试、17 项自动化策略测试和打包脚本边界回归通过。当前兼容性验收覆盖 Windows 11 x64。Windows 10 实机兼容性以及弹弹play 真实鉴权和加载待补测。[CI 验证](https://github.com/QIAN-SHU-QAQ/Banmaku/actions/runs/45181250683)
+## 播放与续播
 
-## 验收记录（2026-11-18）
+搜索作品，打开详情，选择来源和剧集即可播放。启用来源并行查询，部分失败时可以先使用其他已返回的结果。来源检测只抽查清单和媒体样本，不能保证所有剧集始终可用。
 
-Windows 实机确认在线发现、搜索、详情、收藏、选集、播放和拖动可用。公开 TS HLS 样片通过下载器层的取消、续传、文件哈希比对和本地解码。R1 历史有序补交与 R6 配置桥已随 [PR #7](https://github.com/QIAN-SHU-QAQ/Banmaku/pull/7) 合入，两个播放器跨两轮主窗口重启均能恢复同步。验收基线是 `689f8dd`。[基线 CI](https://github.com/QIAN-SHU-QAQ/Banmaku/actions/runs/42163036020)
+播放失败时可使用“换源续播”。应用确认季度与集号后带入已保存时间点，匹配有歧义时手动选集；不同剪辑版本可能需要调整时间轴。详情“继续观看”选择已确认属于同一作品的片源中最新的观看记录。未确认新进度时保留原记录。
 
-**在线续播修复已合入。** Windows 实测从首页、历史和收藏续播第 2 集，三个入口均刷新了播放地址，并从约 180 秒继续。失败时的进度保留和重试已有回归覆盖。[PR #14 验收](https://github.com/QIAN-SHU-QAQ/Banmaku/pull/14#pullrequestreview-5934123910)
+快捷键：空格暂停/继续，`←` / `→` 快退快进，`↑` / `↓` 调整音量，`F` 全屏，`Esc` 退出全屏。选集区的滚轮用于滚动剧集，视频区的滚轮用于音量。
 
-早期候选 `v1.0.0-preview.1` 在干净的 Windows 11 x64 沙盒通过启动、三个入口续播、下载暂停后重启续传、离线播放和旧版数据迁移。受控 HLS 下载的成品 SHA-256 与原始分片按顺序拼接后的值一致，停用片源后仍可从下载页播放。该次验收使用 Preview 1 发布草稿。Windows 10、真实外部片源、Bangumi 跨季匹配和弹弹play 未列入该次通过范围。
+## 网络与资源
 
-沙盒验收使用沙盒内的 HTTP 测试源。下载和离线播放使用 Mux 公开的《Big Buck Bunny》HLS 分片，可以控制分片响应速度，并在下载完成后停用片源。3 分钟定位使用单独生成的 4 分钟测试视频。[Mux 测试播放列表](https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8) · [影片来源](https://peach.blender.org/about/)
+公开作品资料来自 Bangumi；新配置优先尝试 AniBT 的公开资料镜像，失败时回退，并记录服务健康状态。设置中可以选择直连、系统或手动代理，配置自己的作品和图片 HTTPS 服务，并运行诊断。镜像会接收公开作品查询。[镜像说明](https://catcat.blog/2026/05/bangumi-reverse-proxy)
 
-## Windows 安装
+服务暂时不可用时可使用已有缓存和随包目录；随包目录快照为 2026-11-24，包含 28,986 部非成人动画。尚未缓存的封面和在线视频依然需要网络连接。[目录来源与许可](assets/catalog/NOTICE.txt)
 
-- **便携安装包（EXE）**。校验后双击，选择可写目录，解压完成后从 `app\Banmaku.exe` 启动。观看历史、收藏、设置和下载保存在 `UserData`，可以随整个文件夹移动。更新时先退出主窗口和所有播放器，再选择原目录。
-- **ZIP 解压版**。校验后解压，运行目录中的 `Banmaku.exe`。ZIP 继续使用当前 Windows 用户配置，可以读取已有的观看历史、收藏和设置。
+默认 MacCMS 来源包括 LziApi、360zy、魔都、非凡和暴风。也可在设置中添加自己的来源。第三方 API、媒体域名、清晰度和广告内容由上游决定，可能出现超时、403、TLS 故障或临时失效。请切换来源或检查网络，不需要为使用本软件强制安装代理。
 
-1.0.0 随包提供所需的 VC++ DLL。当前验收覆盖 Windows 11 x64，安装包未签名。[完整使用说明](docs/preview-usage.md)
+“高清下载”通过 AniBT 查询发布资源，可保存种子或交给外部 BT 客户端；**1.1.0 尚未内置 BT 下载引擎**。HLS 下载支持未加密、完整 TS 分片的点播，不支持直播、fMP4、字节范围分片或独立音轨组合。
 
-## 现在能做什么
+弹幕为可选功能，需要自行配置弹弹play AppId/AppSecret。缺少凭据不影响播放。[弹弹play 开发者中心](https://dev.dandanplay.com)
 
-- 发现和作品搜索使用 Bangumi 动画作品库。发现页可按「国产动漫」和「日本动漫」浏览，点开作品可预览资料。分类与搜索结果都支持滚动加载。
-- 播放在线视频，切换剧集、倍速、音量和窗口全屏；播放失败时可重试。**视频在独立的播放窗口中打开**，关掉视频窗口不会退出主界面，可以边看边浏览；可在设置里开启「自动播放下一集」并配置默认倍速。
-- 配置弹弹play AppId/AppSecret 后，可按作品和集数加载弹幕，并调整透明度、字号和显示区域。
-- 保存收藏、搜索历史和观看进度。独立播放器可向主窗口同步进度，主窗口重启后旧播放器可自动重连。首页、历史和收藏提供续播入口。
-- 切换浅色、深色或跟随系统的主题，重启后保留选择。
-- 在片源搜索中按作品选择来源，也可先用「测试全部」抽查各版本的首集。设置中可启停、测试和添加自定义 MacCMS 片源。
-- 在详情页选集卡片上点击下载按钮，把剧集离线保存到本机（支持暂停/继续/删除、在文件夹中显示，重启后任务列表保留，完成后可直接在下载页点击播放）。
-- 从 Bangumi 补充评分、制作人员和角色资料，查不到时仍可查看作品和播放。
+## 验证与限制
 
-可从侧栏或发现页打开作品搜索。宽窗口在结果旁打开预览，窄窗口通过弹窗显示。「查找片源」会用片名同时查询所有启用的片源。已知片名时，也可以从作品搜索顶部直接进入「按片源搜索」。
+1.1.0 通过 489 项 Flutter 回归、静态分析和 Windows 构建，安装器通过 D 盘中文路径安装与覆盖升级检查。此前原生实机覆盖同窗口播放、换源后的集号和进度恢复、返回详情、关闭重启、静音恢复、侧栏与全屏、桌面快捷方式及 RTX 4070 Ti 上三种超分算法的实际执行。正式包的最终检查见[1.1.0 更新报告](docs/releases/1.1.0.md)和[开发报告](开发报告.md)。
 
-Windows 版启动时读取手动配置的系统代理，用于 Bangumi 资料、封面和 LziApi 接口请求。
+Windows 10、不同运营商及 AMD/Intel 等其他 GPU 尚未完成全部实机矩阵。GPU 超分采用跨厂商着色器实现，当前验证不代表每张显卡都已测试；计时仅指超分输出阶段，不是完整算法总耗时。**帧生成与 AI 补帧尚未提供。** 自有资料代理的部署模板已提供，但本项目尚未运营自有公共服务器。
 
-Windows 主窗口的最小化、最大化和关闭按钮位于页面顶栏，可拖动顶栏空白处移动窗口。
-
-发现页的「新番时间表」按本机时区显示放送时间、集数和封面。默认从今天起展示 7 天，可以横向浏览日期、按周翻页或回到今天。点击作品会打开作品搜索，随后可查找片源。放送时间和片源上线时间可能不同。[放送数据来源 AniList](https://anilist.co/)
-
-「继续观看」卡片显示原片源、剧集和进度。播放器顶栏显示实际播放来源，已下载的视频显示为「本地文件」。
-
-按空格暂停或继续，`←` / `→` 快退快进，`↑` / `↓` 调整音量，`F` 全屏，`Esc` 退出全屏。
-
-## 使用前需要知道
-
-Banmaku 默认启用 `LziApi`（`cj.lziapi.com`）和 `360zy`（`360zy.com`）。影片由第三方 MacCMS 片源提供。要加片源，可在「设置 → 源管理 → 添加自定义源」填入名称和 HTTP 或 HTTPS API 地址，例如 `https://example.com/api.php/provide/vod/`。配置只保存在本机。[默认片源配置](lib/services/scraper/source_config.dart)
-
-自定义片源需要提供可识别的国产动漫、日本动漫或日韩动漫分类。对于「日韩动漫」分类，片源搜索会参考产地筛出日本作品。
-
-片源搜索只显示至少有一个 HTTP 或 HTTPS 剧集地址的作品。匹配的标题版本会合并到同一张卡片，明确不同的季或年份会分开显示。同一来源的重复条目只出现一次。选中卡片后可在「选择片源」查看各版本，选定来源后进入详情选集。部分片源查询失败时，可继续使用已有结果或点「重新查询」。
-
-「选择片源」里的「测试全部」抽查当前作品每个版本的首个剧集。HLS 会尝试读取播放列表和一个媒体分片，直链会尝试读取开头的一小段。后续剧集和实际解码以播放结果为准。「源管理」里的「测试」检查单个源的 API 连接和数据返回。
-
-首页、分类和搜索结果都支持继续加载。Bangumi 会按标题相似度和季号判断候选，无法可靠匹配时省略资料。
-
-弹幕为可选功能。请在「设置 → 弹幕 → 弹弹play 账号」填写 AppId/AppSecret。播放器右侧会显示匹配结果或缺少凭据的提示。自动匹配会参考作品名、季数和集数，用户也可以手动选择。[弹弹play 开发者中心](https://dev.dandanplay.com)
-
-详情页选集卡片旁的下载按钮可加入队列，下载页支持暂停、继续、删除和在文件夹中显示，任务在重启后保留。完成后点击任务即可在应用内播放，也可用第三方播放器打开保存的 `.ts` 文件。文件默认保存在系统“文档”目录下的 `Banmaku/Downloads/`。当前支持未加密、以完整 TS 分片提供的 HLS 点播。
-
-设置页可保存主题、配置自动连播与默认倍速，并可在「源管理」中启停、测试、添加或删除数据源。版本更新通过 GitHub Releases 提供。
-
-收藏和观看历史保存在本机。续播会从原片源刷新原集和进度。无法确认原集时，可重试或换源搜索同一片名，再手动选择季和集。新片源的进度会单独保存。
-
-每个 Banmaku 播放窗口运行在独立进程中。关闭播放窗口后，主窗口仍可浏览。播放器把观看进度、收藏和搜索历史操作发给主窗口进程，由它合并到最新数据并刷新界面。主窗口关闭期间，播放器将操作记录到本地日志。主窗口重启后会重新建立会话、回放日志，并接收仍在运行的播放器补交的操作。下载任务配置由主窗口进程写入。
-
-### 修复状态与限制
-
-2026-11-03 至 2026-11-04 的 Windows 实机检验发现的问题，已由 PR #4、#5、#6 和后续 R1–R7 分轮处理。[PR #4](https://github.com/QIAN-SHU-QAQ/Banmaku/pull/4) · [PR #5](https://github.com/QIAN-SHU-QAQ/Banmaku/pull/5) · [PR #6](https://github.com/QIAN-SHU-QAQ/Banmaku/pull/6)
-
-- **观看历史可能丢失（已修复）。** 独立播放器写入的新记录以语义操作（upsert）交给主窗口进程，由主进程在最新历史列表上合并，多个播放器同时写也不会互相覆盖；主窗口历史页会即时刷新，修改“自动播放下一集”等设置不会再覆盖新历史。主窗口关闭期间播放器的操作会写入离线日志，下次启动时合并。
-- **暂停下载会重置进度显示（已修复）。** 取消/异常分支改为基于当前任务写回状态，暂停后保留最新进度；继续下载仍会从断点恢复并完成。
-- **主窗口重启后旧播放器实时同步中断（已修复并实测）。** 在提交 `2da2d91` 上，保留同一批两个播放器，连续关闭、重开主窗口两次；两轮均能自动发现新会话，观看时间持续更新，离线日志清空，历史与新增收藏保留。旧会话请求被拒绝，当前会话请求正常。
-- **断点下载混拼旧分片（已修复）。** 下载器记录清单指纹、分片 URI、大小与 SHA-256。复用分片需要通过本地完整性检查和远端验证，无法确认时重新下载。
-- **部分不支持的 HLS 格式被当成功（已修复）。** 下载器在下载主体前明确拒绝 fMP4（`EXT-X-MAP`）、`EXT-X-BYTERANGE`、独立音轨（`EXT-X-MEDIA:TYPE=AUDIO`）、直播/滚动列表和加密流，不会输出缺少初始化段的文件却报告完成。
-- **在线续播与历史保护。** 三个入口从原片源刷新详情，再定位原集和原进度。缺集、身份不明确或刷新失败时可重试或换源重搜。播放起点尚未确认时，播放器保留原历史。
-- **弹幕季号匹配与手动关联已合入。** 自动匹配排除明确错季的候选，手动选择按作品和剧集保存，可恢复自动匹配。真实服务验收待测试凭据。
-- **Bangumi 匹配与降级已合入。** 明确错季或无法可靠判断时省略资料，角色接口失败时保留已取得的评分和制作资料。手动匹配按作品保存。空结果和窄布局下也可改关键词重搜，已有手动关联可以解除。
-- **离线旧历史补交覆盖新进度（已修复）。** 写入进入单客户端的 seq 有序队列，补交按旧→新顺序提交；历史按 `watchedAt` 合并（用户主动回退到更早进度时以新的观看时间覆盖），删除记录以 tombstone 防止旧日志复活。主进程回放离线日志同样遵守这些规则。
-- **配置桥会话可被省略（已修复）。** 正式协议要求当前会话 token，缺失/空值/类型错误/旧 token 均拒绝；请求先经过允许键、允许操作、结构与大小校验，失败整批拒绝不写入。
-
-R1–R8 的原始验收用例和当前合入状态见 [R1–R8 验收清单](docs/reviews/2026-11-04-development-direction.md)。
-
-### 验收记录（2026-11-06）
-
-PR #7（R1 历史有序补交/版本规则 + R6 配置桥强制会话校验）在修复提交 `b3ab3be` 上的验证记录：
-
-- **自动化测试**：`flutter test` 200/200 通过，`dart format` 无改动，`flutter analyze` 0 issue。
-- **GitHub CI**：`CI validation` 通过（精确 head/base 的隔离测试与 Windows 构建）；`Build Windows preview` 通过并产出便携包。
-- **集成验证**：main `1f0b338` + 本 PR 合并后 200/200 测试通过；Windows Release 构建成功，`scripts/test-scripts.ps1` 边界回归全部通过。
-- **实机验证**：双播放器 + 主窗口重启场景通过——R6 会话校验生效、旧播放器自动重连、离线日志回放后观看时间单调前进、日志清空。
-- **合并后复验**：在 `689f8dd` 重跑 200 项 Flutter 测试和 Windows Release 构建，并在独立配置中完成双播放器两轮重启。缺失、空值、错误类型和旧会话均被拒绝。旧操作重传保留 20 秒进度，后来主动回退到 5 秒可保存。[PR #7 合并记录](https://github.com/QIAN-SHU-QAQ/Banmaku/pull/7)
+已知问题包括部分第三方片源不可用或带上游广告水印，辅助功能进度文本偶尔与实际播放时间不同步。不要将单次成功续播理解为所有来源、所有网络均稳定。
 
 ## 从源码运行
 
-项目以 Windows 桌面端为开发和验证目标。准备 Git、Flutter SDK，以及带有 C++ 桌面开发组件和 Windows SDK 的 Visual Studio。
-
-`pubspec.yaml` 要求 Dart `^3.7.2`，没有单独声明 Flutter 最低版本。本地验证使用 Windows 11、Flutter 3.29.3 / Dart 3.7.2；Visual Studio 2026 的使用依赖本地 Flutter 工具补丁，环境细节见[开发报告](开发报告.md#构建环境)。
-
-两个在 Windows 上实际踩过的前提：
-
-- **开启 Windows 开发者模式**（设置 → 系统 → 开发者选项）。插件构建要创建符号链接，否则 `flutter pub get` 会警告、`flutter build windows` 会直接失败。
-- **项目路径不要包含中文/非 ASCII 字符**。着色器编译器（impellerc）无法写入非 ASCII 路径，构建会报 `Could not write file .../ink_sparkle.frag`。如果仓库在中文目录，可用目录联接从 ASCII 路径构建：
-
-  ```powershell
-  New-Item -ItemType Directory -Path E:\dev -Force
-  New-Item -ItemType Junction -Path E:\dev\Banmaku -Target "E:\项目\Banmaku"
-  Set-Location E:\dev\Banmaku
-  flutter build windows
-  ```
-
-在 PowerShell 中运行：
+需要 Flutter 3.29.3、Dart、Visual Studio C++ 桌面开发组件、Windows SDK 与 CMake。依赖按锁文件安装。
 
 ```powershell
-git clone https://github.com/QIAN-SHU-QAQ/Banmaku.git
-cd Banmaku
-flutter doctor -v
 flutter pub get --enforce-lockfile
 flutter run -d windows
 ```
 
-如果下载依赖遇到网络问题，可以先在当前 PowerShell 会话设置镜像，再执行 `flutter pub get`：
+构建与检查：
 
 ```powershell
-$env:PUB_HOSTED_URL = "https://pub.flutter-io.cn"
-$env:FLUTTER_STORAGE_BASE_URL = "https://storage.flutter-io.cn"
+dart format --output=none --set-exit-if-changed lib test
+flutter analyze --no-pub
+flutter test --no-pub
+flutter build windows --release --no-pub
+pwsh -File scripts/test-scripts.ps1
+pwsh -File scripts/package-portable.ps1 -Version 1.1.0 -IncludeInstaller
 ```
 
-切换包源后请检查 `pubspec.lock` 的差异，避免把源切换引起的依赖版本变化混入其他修改。复现下面的检验结果时，应使用仓库锁定的版本。
+单文件安装器还需要 Inno Setup 6。产物与校验文件位于 `dist/`，不会提交到源码仓库；发行二进制通过 GitHub Releases 提供。[Windows 工作流](.github/workflows/windows-build.yml)
 
-### 检查与构建
+## 许可与反馈
 
-```powershell
-flutter analyze
-flutter test
-flutter build windows --release
-```
+代码采用 [MIT 许可](LICENSE)。Anime4K 与 ArtCNN 的着色器许可保留在 [assets/shaders](assets/shaders)。作品资料、海报和视频权利归相应权利人，仓库不托管视频。
 
-仓库已配置 GitHub Actions：主分支 push 和 PR 的受控 CI 会检查自动化策略、Dart 格式、`flutter analyze`、`flutter test` 并构建 Windows Release。PR 由主分支机器人自动派发验证；纯文档满足条件后自动合并，代码需要当前提交的维护者审核，关键代码还需专项验收。规则和异常处理见 [PR 自动检查与合并](.github/AUTOMATION.md)。
-
-测试使用离线替身，不需要请求在线片库。实际播放与第三方接口的可用性需要另行实测。
-
-2026-11-04 在 Windows、Flutter 3.29.3 / Dart 3.7.2 下，针对合并提交 [`2da2d91`](https://github.com/QIAN-SHU-QAQ/Banmaku/commit/2da2d91dd3ab86b2660dc8c85e40135a8f2bef39) 使用锁定依赖完成检验：
-
-| 检查 | 结果 |
-| --- | --- |
-| Dart 格式检查 | 78 个文件，0 修改 |
-| `flutter analyze` | 无问题 |
-| `flutter test` | 120 个测试全部通过 |
-| Windows Release 构建 | 成功 |
-| 双播放器跨两次主窗口重启 | 两轮自动重连，两个作品的观看时间持续推进 |
-| 离线日志与数据保留 | 两轮积压日志均清空，两条历史及主窗口新增收藏保留 |
-| 会话检查 | 携带旧会话的请求被拒绝，当前会话请求成功 |
-
-本轮实机回归使用本地测试源与公开 HLS 样片，重点验证跨进程存储和重连。此前已分轮验证在线播放、全屏按钮及 Esc 恢复、分类和搜索分页、HLS 下载、离线播放、暂停后重启续传及自动切集；本轮未重新操作全部功能，也未做长期压力测试或安装包验收。
-
-**真实弹幕服务仍未完成验收**：没有有效的弹弹play AppId/AppSecret，尚未验证真实服务的鉴权、匹配和滚动效果。以上通过结论限定于列出的检查与操作场景。
-
-构建目录为 `build/windows/x64/runner/Release/`。运行或复制程序时，请保留整个目录，包括 DLL 和 `data/`；只复制 `Banmaku.exe` 无法正常运行。
-
-### Windows 播放失败排查（Low 完整性标签）
-
-如果播放时界面显示：
-
-```
-PathAccessException: Cannot create file, path = '\?\C:\Users\<用户>\AppData\Local\Temp\...' (OS Error: 拒绝访问, errno = 5)
-```
-
-通常是**运行目录里的文件带了 Low 完整性标签**（某些沙箱化构建/复制环境会把子进程降到 Low IL，其产物会继承 Low 标签）。Windows 会据此以 Low 完整性启动程序，media_kit 因此无法在 `%TEMP%` 创建临时播放列表文件，视频无法播放。
-
-检查与修复（在 PowerShell 中执行）：
-
-```powershell
-# 查看是否带 Low 标签
-icacls "E:\项目\Banmaku\运行版" /T | Select-String "Mandatory Label"
-# 统一改成 Medium（对整个运行目录执行一次）
-icacls "E:\项目\Banmaku\运行版" /setintegritylevel Medium /T
-```
-
-修复后重新启动应用，任务管理器中 `Banmaku.exe` 的完整性级别应为「中等 / Medium」。以后每次构建并复制到运行目录后，如果构建环境是沙箱（或用脚本部署），都需要重新执行这条命令；仓库里的 `scripts/deploy-release.ps1` 会自动完成复制、修正标签和更新快捷方式：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\deploy-release.ps1
-```
-
-### 构建 Windows 便携预览包
-
-仓库提供 `scripts/package-portable.ps1`：从 Release 构建目录生成版本化便携 ZIP、附使用说明与许可，并输出 SHA-256 校验文件。缺少 exe/DLL/`data/` 或发现日志、缓存、个人配置等不应分发的文件时会直接失败。
-
-```powershell
-flutter build windows --release
-powershell -ExecutionPolicy Bypass -File scripts\package-portable.ps1
-```
-
-产物保存在 `dist/`，包括 `Banmaku-<版本>-windows-x64.zip` 和同名 `.sha256` 文件。CI 会在干净的 Windows runner 上执行锁定依赖解析、格式检查、分析、测试、Release 构建和打包。手动触发时可选择创建发布草稿。每次更换候选包后，在干净 Windows 环境复验启动、播放、下载和升级，并记录结果。[Windows 构建工作流](.github/workflows/windows-build.yml)
-
-构建单文件便携安装包时，安装 Inno Setup 6 后向打包脚本传入 `-IncludeInstaller`。CI 同时提供 `Banmaku-<版本>-windows-x64-portable.exe`、ZIP 和两份校验文件。便携安装包的数据随目录移动。[便携模式用法](docs/preview-usage.md#单文件便携安装包)
-
-
-## 参考
-
-弹幕功能选型时做过的调研（结论：渲染直接用 MIT 依赖，数据协议自行实现）：
-
-| 项目或文档 | 本项目中的用途 |
-| --- | --- |
-| [Predidit/canvas_danmaku](https://github.com/Predidit/canvas_danmaku) | 直接依赖，使用 Dart Canvas 渲染弹幕 |
-| [Predidit/Kazumi](https://github.com/Predidit/Kazumi) | 流程参考，未直接复用代码 |
-| [open-ani/animeko](https://github.com/open-ani/animeko) | 协议实现参考，未直接复用代码 |
-| [弹弹play 开放 API](https://doc.dandanplay.com/open/) | 弹幕数据来源，需要配置 AppId/AppSecret |
-
-## 继续开发
-
-1. **补验外部服务与兼容性。** 有测试凭据时核对弹弹play 鉴权、作品及剧集匹配和加载。Windows 10 兼容性单独记录。
-2. **实现本地追番管理。** 支持想看、在看、看完和筛选，验收同一作品的不同季度分别保存、重启后状态可读。
-
-详细代码边界、版本验收和后续计划见开发报告。早期在线续播等修复保留在历史验收记录中。[开发报告](开发报告.md) · [早期在线验收](docs/reviews/2026-11-06-online-acceptance-next-phase.md)
-
-报告问题时，附上 Windows 版本、操作步骤、出错页面和错误信息；涉及播放时补充作品、集数及是否能重现。请勿提交个人凭据。
-
-代码采用 [MIT 许可](LICENSE)。应用从第三方接口读取内容，仓库不托管视频；视频、海报和作品资料的权利归各自权利人。
+反馈时请提供 Windows 版本、Banmaku 版本、操作步骤，以及涉及的作品、来源、集数和错误信息。请勿提交个人凭据或完整用户配置。

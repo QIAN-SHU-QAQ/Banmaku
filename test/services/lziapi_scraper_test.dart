@@ -49,6 +49,8 @@ Never _fail(RequestOptions options) =>
     );
 
 void main() {
+  final lzi = SourceConfig.defaults().singleWhere((s) => s.id == 'lziapi');
+  final alternate = SourceConfig.defaults().singleWhere((s) => s.id == '360zy');
   late _Adapter adapter;
   late HttpClientAdapter previous;
   late LziApiScraper scraper;
@@ -59,7 +61,7 @@ void main() {
 
   setUp(() {
     previous = HttpClient().dio.httpClientAdapter;
-    scraper = LziApiScraper();
+    scraper = LziApiScraper(primary: lzi, fallbacks: [alternate]);
   });
   tearDown(() => HttpClient().dio.httpClientAdapter = previous);
 
@@ -191,8 +193,7 @@ void main() {
     expect(adapter.requests.length, 2);
   });
   test('自定义主源使用自己的分类编号，全部不限制分类', () async {
-    final defaults = SourceConfig.defaults();
-    final custom = LziApiScraper(primary: defaults.last, fallbacks: []);
+    final custom = LziApiScraper(primary: alternate, fallbacks: []);
     respond((o) {
       if (o.queryParameters['ac'] == 'list') {
         return {
@@ -214,10 +215,7 @@ void main() {
     expect(adapter.requests.length, 3);
   });
   test('父分类汇总有内容的子分类，分页使用相同来源和上游页码', () async {
-    final custom = LziApiScraper(
-      primary: SourceConfig.defaults().last,
-      fallbacks: [],
-    );
+    final custom = LziApiScraper(primary: alternate, fallbacks: []);
     respond((request) {
       if (request.queryParameters['ac'] == 'list') {
         return {
@@ -266,10 +264,7 @@ void main() {
   });
 
   test('上游已经汇总子分类时沿用其分页', () async {
-    final custom = LziApiScraper(
-      primary: SourceConfig.defaults().last,
-      fallbacks: [],
-    );
+    final custom = LziApiScraper(primary: alternate, fallbacks: []);
     respond((request) {
       if (request.queryParameters['ac'] == 'list') {
         return {
@@ -360,10 +355,9 @@ void main() {
     expect(adapter.requests, isEmpty);
   });
   test('裸数字 ID 不会请求已禁用或缺失的 LziApi', () async {
-    final defaults = SourceConfig.defaults();
     final custom = LziApiScraper(
-      primary: defaults.last,
-      fallbacks: [defaults.first.copyWith(enabled: false)],
+      primary: alternate,
+      fallbacks: [lzi.copyWith(enabled: false)],
     );
     respond((_) => _list([_video(1)]));
 
@@ -373,7 +367,7 @@ void main() {
   });
   test('已禁用的当前源不会收到分类请求', () async {
     final disabled = LziApiScraper(
-      primary: SourceConfig.defaults().last.copyWith(enabled: false),
+      primary: alternate.copyWith(enabled: false),
       fallbacks: [],
     );
     respond((_) => _list([]));

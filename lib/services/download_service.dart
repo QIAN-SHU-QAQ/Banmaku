@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 
 import 'm3u8/m3u8_downloader.dart';
 import 'portable_profile.dart';
@@ -19,6 +20,7 @@ enum DownloadStatus {
   merging,
   paused,
   completed,
+  missing,
   failed,
 }
 
@@ -30,6 +32,7 @@ extension DownloadStatusX on DownloadStatus {
     DownloadStatus.merging => '合并中',
     DownloadStatus.paused => '已暂停',
     DownloadStatus.completed => '已完成',
+    DownloadStatus.missing => '文件缺失',
     DownloadStatus.failed => '失败',
   };
 
@@ -47,9 +50,13 @@ class DownloadTask {
   final String url;
   final String? videoId;
   final String? cover;
+  final String? videoTitle;
+  final String? episodeTitle;
+  final int? episodeIndex;
   final String savePath;
   final DownloadStatus status;
   final double progress;
+  final int bytesPerSecond;
   final String? error;
   final DateTime createdAt;
 
@@ -60,8 +67,12 @@ class DownloadTask {
     required this.savePath,
     this.videoId,
     this.cover,
+    this.videoTitle,
+    this.episodeTitle,
+    this.episodeIndex,
     this.status = DownloadStatus.queued,
     this.progress = 0,
+    this.bytesPerSecond = 0,
     this.error,
     required this.createdAt,
   });
@@ -70,6 +81,7 @@ class DownloadTask {
     String? savePath,
     DownloadStatus? status,
     double? progress,
+    int? bytesPerSecond,
     String? error,
     bool clearError = false,
   }) {
@@ -79,9 +91,13 @@ class DownloadTask {
       url: url,
       videoId: videoId,
       cover: cover,
+      videoTitle: videoTitle,
+      episodeTitle: episodeTitle,
+      episodeIndex: episodeIndex,
       savePath: savePath ?? this.savePath,
       status: status ?? this.status,
       progress: progress ?? this.progress,
+      bytesPerSecond: bytesPerSecond ?? this.bytesPerSecond,
       error: clearError ? null : (error ?? this.error),
       createdAt: createdAt,
     );
@@ -93,6 +109,9 @@ class DownloadTask {
     'url': url,
     'videoId': videoId,
     'cover': cover,
+    if (videoTitle != null) 'videoTitle': videoTitle,
+    if (episodeTitle != null) 'episodeTitle': episodeTitle,
+    if (episodeIndex != null) 'episodeIndex': episodeIndex,
     'savePath': savePath,
     'status': status.name,
     'progress': progress,
@@ -107,6 +126,9 @@ class DownloadTask {
       url: json['url'] as String? ?? '',
       videoId: json['videoId'] as String?,
       cover: json['cover'] as String?,
+      videoTitle: json['videoTitle'] as String?,
+      episodeTitle: json['episodeTitle'] as String?,
+      episodeIndex: json['episodeIndex'] as int?,
       savePath: json['savePath'] as String? ?? '',
       status: DownloadStatus.values.firstWhere(
         (s) => s.name == json['status'],
@@ -121,9 +143,40 @@ class DownloadTask {
   }
 }
 
-/// 下载服务：m3u8 → 本地 .ts 文件。
+class DownloadSettings {
+  const DownloadSettings({
+    this.directory,
+    this.concurrentTasks = 2,
+    this.limitBytesPerSecond = 0,
+  });
+
+  final String? directory;
+  final int concurrentTasks;
+  final int limitBytesPerSecond;
+
+  factory DownloadSettings.fromJson(Map<String, dynamic> json) {
+    final path = json['directory'];
+    return DownloadSettings(
+      directory:
+          path is String && p.isAbsolute(path) ? p.normalize(path) : null,
+      concurrentTasks: ((json['concurrentTasks'] as num?)?.toInt() ?? 2).clamp(
+        1,
+        8,
+      ),
+      limitBytesPerSecond: ((json['limitBytesPerSecond'] as num?)?.toInt() ?? 0)
+          .clamp(0, 100 * 1024 * 1024),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'directory': directory,
+    'concurrentTasks': concurrentTasks,
+    'limitBytesPerSecond': limitBytesPerSecond,
+  };
+}
+
+/// 下载服务：管理 HLS 与媒体直链的离线文件。
 ///
-/// - 队列并发上限 [maxConcurrent] 个任务；
 /// - 暂停后再次开始会复用 `.segments/` 已完成分片（断点续传）；
 /// - 任务列表持久化，应用重启后恢复（进行中的任务标记为暂停）。
 class DownloadService {
@@ -136,7 +189,7 @@ class DownloadService {
        _portableDownloads = portableDownloads;
 
   static const String _storageKey = 'downloads_v1';
-  static const int maxConcurrent = 2;
+  static const String _settingsKey = 'download_settings_v1';
 
   final M3u8Downloader _downloader;
   final Future<Directory> Function() _baseDirectory;
@@ -144,20 +197,61 @@ class DownloadService {
 
   final List<DownloadTask> _tasks = [];
   final List<String> _queue = [];
-  final Map<String, CancelToken> _cancelTokens = {};
+  final Map<String, ({CancelToken token, Completer<void> finished})> _runs = {};
+  final Set<String> _deleting = {};
   final StreamController<List<DownloadTask>> _controller =
       StreamController<List<DownloadTask>>.broadcast();
-  int _active = 0;
-  bool _initialized = false;
+  Future<void>? _initialization;
+  bool _disposed = false;
+  DownloadSettings _settings = const DownloadSettings();
+  DownloadSettings get settings => _settings;
 
   Stream<List<DownloadTask>> get taskStream => _controller.stream;
   List<DownloadTask> get tasks => List.unmodifiable(_tasks);
 
-  Future<void> init() async {
-    if (_initialized) return;
-    _initialized = true;
+  Future<void> init() => _initialization ??= _load();
+
+  Future<String> effectiveDirectory() async {
+    await init();
+    return _settings.directory ?? (await _defaultDownloadsDirectory()).path;
+  }
+
+  Future<void> saveSettings(DownloadSettings settings) async {
+    await init();
+    final path = settings.directory?.trim();
+    if (path != null && !p.isAbsolute(path)) {
+      throw const FormatException('请输入绝对目录路径，例如 D:\\Banmaku\\Downloads');
+    }
+    final updated = DownloadSettings.fromJson({
+      ...settings.toJson(),
+      'directory': path,
+    });
+    if (updated.directory case final String directory) {
+      await Directory(directory).create(recursive: true);
+    }
+    final prefs = await SharedPreferences.getInstance();
+    if (!await prefs.setString(_settingsKey, jsonEncode(updated.toJson()))) {
+      throw StateError('保存下载设置失败');
+    }
+    _settings = updated;
+    _downloader.limitBytesPerSecond = updated.limitBytesPerSecond;
+    _pump();
+  }
+
+  Future<void> _load() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      final settings = prefs.getString(_settingsKey);
+      if (settings != null) {
+        try {
+          _settings = DownloadSettings.fromJson(
+            jsonDecode(settings) as Map<String, dynamic>,
+          );
+          _downloader.limitBytesPerSecond = _settings.limitBytesPerSecond;
+        } catch (error) {
+          debugPrint('恢复下载设置失败: $error');
+        }
+      }
       final raw = prefs.getString(_storageKey);
       if (raw != null && raw.isNotEmpty) {
         final list = jsonDecode(raw) as List;
@@ -166,10 +260,17 @@ class DownloadService {
           var task = DownloadTask.fromJson(item);
           final portable = _portableDownloads;
           if (portable != null) {
-            if (!isPortableDownloadName(task.savePath)) continue;
-            task = task.copyWith(
-              savePath: p.join(portable.path, task.savePath),
-            );
+            if (p.isAbsolute(task.savePath)) {
+              if (item['externalPath'] != true ||
+                  !isPortableDownloadName(p.basename(task.savePath))) {
+                continue;
+              }
+            } else {
+              if (!isPortableDownloadName(task.savePath)) continue;
+              task = task.copyWith(
+                savePath: p.join(portable.path, task.savePath),
+              );
+            }
           }
           // 上次退出时仍在进行中的任务：重启后标记为暂停，等待用户继续。
           if (task.status.isActive) {
@@ -178,6 +279,7 @@ class DownloadService {
           _tasks.add(task);
         }
         _tasks.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        _refreshLocalFiles();
         _emit();
       }
     } catch (e) {
@@ -191,10 +293,13 @@ class DownloadService {
     required String url,
     String? videoId,
     String? cover,
+    String? videoTitle,
+    String? episodeTitle,
+    int? episodeIndex,
   }) async {
     await init();
     final dir = await _downloadsDirectory();
-    final id = DateTime.now().microsecondsSinceEpoch.toString();
+    final id = const Uuid().v4();
     final savePath = p.join(dir.path, '${_safeFileName(title)}-$id.ts');
     final task = DownloadTask(
       id: id,
@@ -202,6 +307,9 @@ class DownloadService {
       url: url,
       videoId: videoId,
       cover: cover,
+      videoTitle: videoTitle,
+      episodeTitle: episodeTitle,
+      episodeIndex: episodeIndex,
       savePath: savePath,
       createdAt: DateTime.now(),
     );
@@ -215,19 +323,20 @@ class DownloadService {
 
   void pauseTask(String id) {
     final task = _find(id);
-    if (task == null || !task.status.isActive) return;
+    if (task == null || !task.status.isActive || _deleting.contains(id)) return;
     _queue.remove(id);
-    _cancelTokens.remove(id)?.cancel();
-    _replace(task.copyWith(status: DownloadStatus.paused));
+    _runs[id]?.token.cancel();
+    _replace(task.copyWith(status: DownloadStatus.paused, bytesPerSecond: 0));
     _emit();
     unawaited(_persist());
   }
 
   void resumeTask(String id) {
     final task = _find(id);
-    if (task == null) return;
+    if (task == null || _deleting.contains(id)) return;
     if (task.status != DownloadStatus.paused &&
-        task.status != DownloadStatus.failed) {
+        task.status != DownloadStatus.failed &&
+        task.status != DownloadStatus.missing) {
       return;
     }
     _replace(task.copyWith(status: DownloadStatus.queued, clearError: true));
@@ -239,46 +348,113 @@ class DownloadService {
 
   Future<void> removeTask(String id) async {
     final task = _find(id);
-    if (task == null) return;
+    if (task == null || !_deleting.add(id)) return;
     _queue.remove(id);
-    _cancelTokens.remove(id)?.cancel();
-    _tasks.removeWhere((t) => t.id == id);
-    _emit();
-    await _persist();
-    await _deletePartials(task);
+    final run = _runs[id];
+    run?.token.cancel();
+    try {
+      if (run != null) await run.finished.future;
+      await _deletePartials(_find(id) ?? task);
+      _tasks.removeWhere((t) => t.id == id);
+    } on FileSystemException {
+      final current = _find(id) ?? task;
+      _replace(
+        current.copyWith(
+          status:
+              current.status.isActive ? DownloadStatus.paused : current.status,
+          bytesPerSecond: 0,
+          error: '无法删除文件，请检查文件占用和目录权限后重试',
+        ),
+      );
+      _refreshLocalFiles();
+    } finally {
+      _deleting.remove(id);
+      _emit();
+      await _persist();
+    }
   }
 
   Future<void> clearCompleted() async {
     final completed =
-        _tasks.where((t) => t.status == DownloadStatus.completed).toList();
-    _tasks.removeWhere((t) => t.status == DownloadStatus.completed);
-    _emit();
-    await _persist();
-    for (final task in completed) {
-      await _deletePartials(task);
+        _tasks
+            .where((t) => t.status == DownloadStatus.completed)
+            .map((t) => t.id)
+            .toList();
+    for (final id in completed) {
+      await removeTask(id);
     }
   }
 
+  void refreshLocalFiles() {
+    if (_refreshLocalFiles()) {
+      _emit();
+      unawaited(_persist());
+    }
+  }
+
+  bool _refreshLocalFiles() {
+    var changed = false;
+    for (var index = 0; index < _tasks.length; index++) {
+      final task = _tasks[index];
+      final status = task.status;
+      if (status != DownloadStatus.completed &&
+          status != DownloadStatus.missing) {
+        continue;
+      }
+      final exists =
+          task.savePath.isNotEmpty && File(task.savePath).existsSync();
+      if (exists != (status == DownloadStatus.completed)) {
+        _tasks[index] = task.copyWith(
+          status: exists ? DownloadStatus.completed : DownloadStatus.missing,
+          progress: exists ? 1 : 0,
+        );
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   void _pump() {
-    while (_active < maxConcurrent && _queue.isNotEmpty) {
-      final id = _queue.removeAt(0);
+    while (!_disposed && _runs.length < _settings.concurrentTasks) {
+      final index = _queue.indexWhere((id) => !_runs.containsKey(id));
+      if (index < 0) return;
+      final id = _queue.removeAt(index);
       final task = _find(id);
       if (task == null) continue;
-      _active++;
+      final run = (token: CancelToken(), finished: Completer<void>());
+      _runs[id] = run;
       unawaited(
-        _run(task).whenComplete(() {
-          _active--;
+        _run(task, run.token).whenComplete(() {
+          _runs.remove(id);
+          run.finished.complete();
           _pump();
         }),
       );
     }
   }
 
-  Future<void> _run(DownloadTask task) async {
-    final token = CancelToken();
-    _cancelTokens[task.id] = token;
+  Future<void> _run(DownloadTask task, CancelToken token) async {
     _replace(task.copyWith(status: DownloadStatus.resolving, progress: 0));
     _emit();
+    var received = 0;
+    var previousBytes = 0;
+    final elapsed = Stopwatch()..start();
+    var previousTime = 0;
+    final rateTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      final current = _find(task.id);
+      if (token.isCancelled || current?.status != DownloadStatus.downloading) {
+        return;
+      }
+      final now = elapsed.elapsedMicroseconds;
+      final speed =
+          ((received - previousBytes) * 1000000 / (now - previousTime)).round();
+      previousBytes = received;
+      previousTime = now;
+      if (speed != current!.bytesPerSecond) {
+        _replace(current.copyWith(bytesPerSecond: speed));
+        _emit();
+      }
+    });
 
     try {
       final result = await _downloader.download(
@@ -287,68 +463,77 @@ class DownloadService {
         cancelToken: token,
         onProgress: (progress) {
           if (token.isCancelled) return;
+          received = progress.receivedBytes;
+          final current = _find(task.id) ?? task;
+          final phase = switch (progress.phase) {
+            M3u8DownloadPhase.resolving => DownloadStatus.resolving,
+            M3u8DownloadPhase.downloading ||
+            M3u8DownloadPhase.done => DownloadStatus.downloading,
+            M3u8DownloadPhase.merging => DownloadStatus.merging,
+          };
+          if (phase == current.status &&
+              (progress.fraction - current.progress).abs() < .005) {
+            return;
+          }
           _replace(
-            task.copyWith(
-              status: switch (progress.phase) {
-                M3u8DownloadPhase.resolving => DownloadStatus.resolving,
-                M3u8DownloadPhase.downloading => DownloadStatus.downloading,
-                M3u8DownloadPhase.merging => DownloadStatus.merging,
-                M3u8DownloadPhase.done => DownloadStatus.downloading,
-              },
+            current.copyWith(
+              status: phase,
               progress: progress.fraction,
+              bytesPerSecond:
+                  phase == DownloadStatus.downloading
+                      ? current.bytesPerSecond
+                      : 0,
             ),
           );
           _emit();
         },
       );
+      // A committed output wins a concurrent pause. Removal waits for this
+      // path to be recorded before cleaning it up.
+      _queue.remove(task.id);
       _replace(
         task.copyWith(
           status: DownloadStatus.completed,
           progress: 1,
+          bytesPerSecond: 0,
           savePath: result.filePath,
         ),
       );
     } catch (e) {
-      final cancelled =
-          token.isCancelled || (e is DioException && CancelToken.isCancel(e));
-      // 基于当前任务写回状态/错误：暂停时 pauseTask 已把状态改成 paused，
-      // 如果用 _run 开始时的旧副本会顺带把最新进度覆盖回 0。
+      if (token.isCancelled) return;
+      final cancelled = e is DioException && CancelToken.isCancel(e);
       final current = _find(task.id) ?? task;
       _replace(
         current.copyWith(
           status: cancelled ? DownloadStatus.paused : DownloadStatus.failed,
+          bytesPerSecond: 0,
           error: cancelled ? null : e.toString(),
           clearError: cancelled,
         ),
       );
     } finally {
-      _cancelTokens.remove(task.id);
+      rateTimer.cancel();
       _emit();
       await _persist();
     }
   }
 
   Future<Directory> _downloadsDirectory() async {
-    final dir =
-        _portableDownloads ??
-        Directory(
-          p.join((await _baseDirectory()).path, 'Banmaku', 'Downloads'),
-        );
-    if (!await dir.exists()) {
-      await dir.create(recursive: true);
-    }
-    return dir;
+    return Directory(await effectiveDirectory()).create(recursive: true);
   }
 
+  Future<Directory> _defaultDownloadsDirectory() async =>
+      _portableDownloads ??
+      Directory(p.join((await _baseDirectory()).path, 'Banmaku', 'Downloads'));
+
   Future<void> _deletePartials(DownloadTask task) async {
-    try {
-      final file = File(task.savePath);
+    if (!p.isAbsolute(task.savePath)) return;
+    for (final path in [task.savePath, '${task.savePath}.part']) {
+      final file = File(path);
       if (await file.exists()) await file.delete();
-      final segments = Directory('${task.savePath}.segments');
-      if (await segments.exists()) await segments.delete(recursive: true);
-    } catch (e) {
-      debugPrint('删除下载文件失败: $e');
     }
+    final segments = Directory('${task.savePath}.segments');
+    if (await segments.exists()) await segments.delete(recursive: true);
   }
 
   Future<void> _persist() async {
@@ -359,8 +544,13 @@ class DownloadService {
         jsonEncode(
           _tasks.map((task) {
             final json = task.toJson();
-            if (_portableDownloads != null) {
-              json['savePath'] = p.basename(task.savePath);
+            final portable = _portableDownloads;
+            if (portable != null) {
+              if (p.equals(p.dirname(task.savePath), portable.path)) {
+                json['savePath'] = p.basename(task.savePath);
+              } else {
+                json['externalPath'] = true;
+              }
             }
             return json;
           }).toList(),
@@ -392,10 +582,11 @@ class DownloadService {
   }
 
   void dispose() {
-    for (final token in _cancelTokens.values) {
-      token.cancel();
+    if (_disposed) return;
+    _disposed = true;
+    for (final run in _runs.values) {
+      run.token.cancel();
     }
-    _cancelTokens.clear();
     _controller.close();
   }
 

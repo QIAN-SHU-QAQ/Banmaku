@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:canvas_danmaku/canvas_danmaku.dart';
+import 'package:dio/dio.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import '../../core/window/main_window_chrome.dart';
 import 'package:flutter/services.dart';
@@ -11,20 +14,32 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:audio_video_progress_bar/audio_video_progress_bar.dart';
 
 import '../../core/config/theme.dart';
+import '../../core/network/playback_proxy_relay.dart';
 import '../../core/utils/episode_identity.dart';
+import '../../core/utils/history_resume.dart';
+import '../../core/utils/play_launcher.dart';
+import '../../core/utils/local_playback_progress.dart';
 import '../../core/window/player_window_bridge.dart';
 import '../../models/danmaku_model.dart';
 import '../../models/history_item.dart';
 import '../../models/video_model.dart';
 import '../../providers/danmaku_provider.dart';
 import '../../providers/history_provider.dart';
+import '../../providers/search_provider.dart';
 import '../../providers/settings_provider.dart';
+import '../../providers/video_quality_provider.dart';
+import '../../providers/theme_provider.dart';
 import '../../services/danmaku/dandanplay_client.dart';
 import '../../services/database_service.dart';
+import '../search/playback_search_groups.dart';
+import '../search/widgets/catalog_work_dialog.dart';
+import '../search/widgets/playback_source_dialog.dart';
 import 'playback_session.dart';
 import 'fullscreen_session.dart';
+import 'video_upscale.dart';
 import 'widgets/danmaku_match_dialog.dart';
 import 'widgets/danmaku_overlay.dart';
+import 'widgets/video_upscale_dialog.dart';
 
 final playerFactoryProvider = Provider<Player Function()>(
   (ref) =>
@@ -84,21 +99,33 @@ class PlayerScreen extends ConsumerStatefulWidget {
 }
 
 class _PlayerScreenState extends ConsumerState<PlayerScreen> {
-  late final ThemeData _playerTheme;
+  static const double _maxVolume = 200;
+  late ThemeData _playerTheme;
   late final Player _player;
   VideoController? _controller;
+  VideoUpscale? _upscale;
   late final PlaybackSession _session;
+  PlaybackProxyRelay? _proxyRelay;
   late final FullscreenSession _fullscreen;
   Widget Function(Player)? _surfaceBuilder;
   int get _currentIndex => _session.index;
   bool get _isInitialized => _session.ready;
   Timer? _historyTimer;
   List<EpisodeModel>? _episodeSnapshot;
+  bool _switchingSource = false;
+  bool _committingSourceSwitch = false;
+  int _sourceSwitchRequest = 0;
+  CancelToken? _sourceSwitchToken;
 
   // 全屏与控制栏显隐
   bool get _isFullscreen => _fullscreen.active;
   bool _controlsVisible = true;
+  bool _episodePanelVisible = true;
+  bool _upscaleDialogOpen = false;
+  double _lastAudibleVolume = 100;
+  int? _wheelVolume;
   Timer? _hideControlsTimer;
+  Timer? _wheelVolumeTimer;
 
   // dispose 中不能再用 ref，提前捕获 notifier
   late final HistoryNotifier _historyNotifier;
@@ -115,12 +142,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   @override
   void initState() {
     super.initState();
-    _playerTheme = AppTheme.dark;
     _historyNotifier = ref.read(historyProvider.notifier);
     _settingsNotifier = ref.read(playerSettingsProvider.notifier);
     _player = ref.read(playerFactoryProvider)();
+    if (_player.platform is NativePlayer && !widget.isLocalFile) {
+      _proxyRelay = PlaybackProxyRelay();
+    }
     _surfaceBuilder = ref.read(playerSurfaceProvider);
-    if (_surfaceBuilder == null) _controller = VideoController(_player);
+    final native = _player.platform;
+    if (Platform.isWindows &&
+        native is NativePlayer &&
+        _surfaceBuilder == null) {
+      _upscale = VideoUpscale(_player, native);
+    }
     _session = PlaybackSession(
       player: _player,
       initialUrl: widget.videoUrl,
@@ -129,6 +163,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       episodes: widget.episodes,
       index: widget.currentIndex,
       startAt: widget.startAt,
+      resolveInput: _proxyRelay?.address,
     );
     _fullscreen = FullscreenSession();
     _session.addListener(_sessionChanged);
@@ -145,19 +180,26 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   @override
   void dispose() {
+    _sourceSwitchRequest++;
+    _sourceSwitchToken?.cancel('Player disposed');
     FocusManager.instance.removeEarlyKeyEventHandler(_handleKeyEvent);
     _hideControlsTimer?.cancel();
+    _wheelVolumeTimer?.cancel();
     _historyTimer?.cancel();
     _completedSub?.cancel();
+    _upscale?.dispose();
     _recordHistory();
     _session.removeListener(_sessionChanged);
     _fullscreen.removeListener(_sessionChanged);
     _session.dispose();
+    final relay = _proxyRelay;
+    if (relay != null) unawaited(relay.close());
     _fullscreen.dispose();
     super.dispose();
   }
 
   void _sessionChanged() {
+    _upscale?.setReady(_session.ready);
     if (mounted) setState(() {});
   }
 
@@ -323,6 +365,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     try {
       final nativePlayer = _player.platform;
       if (nativePlayer is NativePlayer) {
+        await nativePlayer.setProperty('volume-max', '200');
         // 缓存秒数：预加载 60 秒
         await nativePlayer.setProperty('cache-secs', '60');
         // 最大前向缓冲：64MB
@@ -341,6 +384,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   Future<void> _configureAndOpen() async {
+    if (_surfaceBuilder == null) {
+      final upscale = _upscale;
+      if (upscale != null) await upscale.initialize();
+      if (!mounted) return;
+      final controller = VideoController(_player);
+      _controller = controller;
+      upscale?.attach(controller);
+      upscale?.configure(ref.read(videoQualityProvider));
+    }
     await _configureMpvProperties();
     // 应用设置中的默认倍速（PlaybackSession 在打开时会保留当前 rate）。
     try {
@@ -413,15 +465,31 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         _session.ambiguousLoadErrorPending) {
       return;
     }
-    if (videoId == null || videoId.isEmpty) return;
-    final snapshots = _episodeModels;
-    if (snapshots == null || snapshots.isEmpty) return;
-    if (_currentIndex < 0 || _currentIndex >= snapshots.length) return;
-
     // 使用会话确认过的进度，而不是原始播放器位置（可能含瞬时回跳）。
     final confirmed = _session.confirmedPosition;
     if (confirmed.inSeconds < 5) return;
 
+    final episodes = widget.episodes;
+    if (episodes == null ||
+        _currentIndex < 0 ||
+        _currentIndex >= episodes.length) {
+      return;
+    }
+    if (widget.isLocalFile) {
+      final downloadId = episodes[_currentIndex]['id'];
+      if (downloadId != null && downloadId.isNotEmpty) {
+        final duration = _player.state.duration;
+        final position =
+            duration > Duration.zero &&
+                    duration - confirmed <= const Duration(seconds: 2)
+                ? Duration.zero
+                : confirmed;
+        unawaited(saveLocalPlaybackPosition(downloadId, position));
+      }
+      return;
+    }
+    if (videoId == null || videoId.isEmpty) return;
+    final snapshots = _episodeModels!;
     unawaited(
       _historyNotifier.record(
         HistoryItem(
@@ -440,6 +508,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   void _playEpisode(int index) {
+    if (_committingSourceSwitch) return;
     if (widget.episodes == null ||
         index < 0 ||
         index >= widget.episodes!.length) {
@@ -447,6 +516,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     }
 
     // 切集前先落盘当前进度
+    _sourceSwitchRequest++;
+    _sourceSwitchToken?.cancel('Episode changed');
+    _switchingSource = false;
     _recordHistory();
 
     // 独立播放窗口：标题跟随当前集更新。
@@ -464,31 +536,221 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   // ---------- 播放控制 ----------
 
+  Future<void> _switchSource() async {
+    final context = this.context;
+    if (_switchingSource || widget.isLocalFile) return;
+    final episodes = _episodeModels;
+    final index = _currentIndex;
+    if (episodes == null || index < 0 || index >= episodes.length) return;
+    final request = ++_sourceSwitchRequest;
+    final token = _sourceSwitchToken = CancelToken();
+    final router = GoRouter.maybeOf(context);
+    final origin = router?.state.uri.toString();
+    var leftOrigin = false;
+    void noteRouteChange() {
+      if (router?.state.uri.toString() != origin) {
+        leftOrigin = true;
+        token.cancel('Player route left');
+      }
+    }
+
+    router?.routerDelegate.addListener(noteRouteChange);
+    bool active() =>
+        mounted &&
+        request == _sourceSwitchRequest &&
+        !leftOrigin &&
+        index == _currentIndex &&
+        (router == null || router.state.uri.toString() == origin);
+    final position = _session.confirmedPosition.inSeconds;
+    final work = VideoModel(
+      id: widget.videoId ?? '',
+      title: widget.videoTitle ?? widget.title,
+    );
+    setState(() => _switchingSource = true);
+    try {
+      final page = await loadSearchPage(
+        ref.read(playbackSearchPageLoaderProvider),
+        catalogSourceKeyword(work.title),
+        cancelToken: token,
+        session: token,
+      );
+      if (!active()) return;
+      final versions =
+          page.results
+              .where(
+                (version) =>
+                    version.episodes?.isNotEmpty == true &&
+                    DatabaseService().historyIdForVideo(version) !=
+                        widget.videoId &&
+                    matchesCatalogPlayback(work, version),
+              )
+              .toList();
+      if (versions.isEmpty) throw StateError('没有找到同一作品和季度的其他播放源');
+      if (!context.mounted) return;
+      final selected = await choosePlaybackSource(
+        context,
+        versions,
+        notice:
+            '当前${episodes[index].title} · $position 秒。不同版本可能有偏移，换源后可用进度条重新定位。',
+      );
+      if (!active() || selected == null) return;
+      final targets = selected.episodes!;
+      var target = matchSourceSwitchEpisode(episodes[index], targets);
+      if (target == null) {
+        if (!context.mounted) return;
+        target = await showDialog<int>(
+          context: context,
+          builder:
+              (dialogContext) => SimpleDialog(
+                title: Text('确认对应剧集 · 原${episodes[index].title}'),
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 24),
+                    child: Text('无法可靠确认同一集，请选择。换源后可用进度条重新定位。'),
+                  ),
+                  for (var i = 0; i < targets.length; i++)
+                    SimpleDialogOption(
+                      onPressed: () => Navigator.pop(dialogContext, i),
+                      child: Text(targets[i].title),
+                    ),
+                  SimpleDialogOption(
+                    onPressed: () => Navigator.pop(dialogContext),
+                    child: const Text('取消'),
+                  ),
+                ],
+              ),
+        );
+      }
+      if (!active() || target == null) return;
+      final episode = targets[target];
+      final url = episode.playUrl ?? episode.url;
+      if (url.trim().isEmpty) throw StateError('所选剧集没有播放地址');
+      final database = DatabaseService();
+      final newId = database.historyIdForVideo(selected);
+      final mapping =
+          widget.videoId == null
+              ? null
+              : database.getBangumiMapping(widget.videoId!);
+      if (mapping != null && database.getBangumiMapping(newId) == null) {
+        await database.setBangumiMapping(newId, mapping);
+      }
+      if (!active()) return;
+      _recordHistory();
+      _committingSourceSwitch = true;
+      await _session.close();
+      if (!active()) return;
+      final newEpisodes =
+          targets
+              .map(
+                (e) => {
+                  'id': e.id,
+                  'title': e.title,
+                  'url': e.playUrl ?? e.url,
+                  'pageUrl': e.url,
+                  'media': e.urlIsMediaPlayback ? 'true' : 'false',
+                },
+              )
+              .toList();
+      if (!context.mounted) return;
+      if (router == null) {
+        unawaited(
+          Navigator.of(context).pushReplacement(
+            MaterialPageRoute<void>(
+              builder:
+                  (_) => PlayerScreen(
+                    videoUrl: url,
+                    title: '${selected.title} - ${episode.title}',
+                    episodes: newEpisodes,
+                    currentIndex: target!,
+                    startAt: position,
+                    videoId: newId,
+                    videoTitle: selected.title,
+                    cover: selected.cover ?? widget.cover,
+                    sourceId: selected.sourceConfigId ?? selected.source,
+                    sourceName: selected.source,
+                  ),
+            ),
+          ),
+        );
+      } else {
+        await launchPlayer(
+          context,
+          videoUrl: url,
+          title: '${selected.title} - ${episode.title}',
+          episodes: newEpisodes,
+          currentIndex: target,
+          startAt: position,
+          videoId: newId,
+          videoTitle: selected.title,
+          cover: selected.cover ?? widget.cover,
+          sourceId: selected.sourceConfigId ?? selected.source,
+          sourceName: selected.source,
+          replaceCurrent: true,
+        );
+      }
+    } catch (error) {
+      if (active() && context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('换源失败：$error')));
+      }
+    } finally {
+      router?.routerDelegate.removeListener(noteRouteChange);
+      if (mounted && request == _sourceSwitchRequest) {
+        setState(() => _switchingSource = false);
+      }
+    }
+  }
+
   void _togglePlay() {
     if (!_isInitialized) return;
     _player.playOrPause();
   }
 
   void _seekBy(int seconds) {
-    if (!_isInitialized) return;
-    var target = _player.state.position + Duration(seconds: seconds);
-    if (target < Duration.zero) target = Duration.zero;
-    // 用户主动跳转：允许结束续播待确认状态并保存新位置。
-    _session.noteUserSeek(target);
-    _player.seek(target);
+    _seekToUser(_player.state.position + Duration(seconds: seconds));
   }
 
   /// 用户拖动进度条：明确意图，允许历史保存新位置（包括拖回更早位置）。
   void _seekToUser(Duration position) {
     if (!_isInitialized) return;
-    final target = position < Duration.zero ? Duration.zero : position;
+    var target = position < Duration.zero ? Duration.zero : position;
+    final duration = _player.state.duration;
+    if (widget.isLocalFile && duration > Duration.zero && target >= duration) {
+      const tail = Duration(seconds: 1);
+      target = duration > tail ? duration - tail : Duration.zero;
+    }
     _session.noteUserSeek(target);
     _player.seek(target);
   }
 
-  void _changeVolume(double delta) {
-    final target = (_player.state.volume + delta).clamp(0.0, 100.0);
-    _player.setVolume(target);
+  void _setVolume(double volume) {
+    final target = volume.clamp(0.0, _maxVolume);
+    if (target > 0) {
+      _lastAudibleVolume = target;
+    } else if (_player.state.volume > 0) {
+      _lastAudibleVolume = _player.state.volume.clamp(0.0, _maxVolume);
+    }
+    unawaited(_player.setVolume(target));
+  }
+
+  void _changeVolume(double delta, {bool showIndicator = false}) {
+    final target = (_player.state.volume + delta).clamp(0.0, _maxVolume);
+    _setVolume(target);
+    if (showIndicator) {
+      _wheelVolumeTimer?.cancel();
+      setState(() => _wheelVolume = target.round());
+      _wheelVolumeTimer = Timer(const Duration(milliseconds: 900), () {
+        if (mounted) setState(() => _wheelVolume = null);
+      });
+    }
+  }
+
+  void _onVideoPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || event.scrollDelta.dy == 0) return;
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      _changeVolume(event.scrollDelta.dy < 0 ? 5 : -5, showIndicator: true);
+    });
   }
 
   void _toggleFullscreen() {
@@ -518,6 +780,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   // ---------- 键盘快捷键（早拦截并消费；方向键长按连发由桌面 KeyRepeatEvent 天生支持） ----------
 
   KeyEventResult _handleKeyEvent(KeyEvent event) {
+    if (_upscaleDialogOpen) return KeyEventResult.ignored;
     final isRepeat = event is KeyRepeatEvent;
     if (event is! KeyDownEvent && !isRepeat) {
       return KeyEventResult.ignored;
@@ -569,7 +832,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // 恒深色：包裹独立的 dark 主题，与全局明暗模式解耦
+    final appearance = ref.watch(themeAppearanceProvider);
+    _playerTheme =
+        appearance.playerAlwaysDark || _isFullscreen
+            ? AppTheme.withAccent(Brightness.dark, appearance.accent.color)
+            : Theme.of(context);
     return Theme(
       data: _playerTheme,
       child: Scaffold(
@@ -594,7 +861,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
             ],
           ),
         ),
-        _buildRightPanel(),
+        if (_episodePanelVisible) _buildRightPanel(),
       ],
     );
   }
@@ -701,7 +968,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               icon: const Icon(Icons.fullscreen_exit, color: Colors.white),
               onPressed: _toggleFullscreen,
             ),
-          if (!overlay) const DesktopWindowControls(),
+          if (!overlay)
+            IconButton(
+              tooltip: _episodePanelVisible ? '收起选集' : '展开选集',
+              icon: Icon(
+                _episodePanelVisible ? Icons.last_page : Icons.first_page,
+                color: Colors.white,
+              ),
+              onPressed:
+                  () => setState(
+                    () => _episodePanelVisible = !_episodePanelVisible,
+                  ),
+            ),
+          if (!overlay)
+            Theme(data: AppTheme.dark, child: const DesktopWindowControls()),
         ],
       ),
     );
@@ -714,45 +994,61 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       color: Colors.black,
       child:
           _isInitialized
-              ? GestureDetector(
-                // 点击视频区域：窗口态切换播放/暂停，全屏态唤起/隐藏控制栏
-                onTap:
-                    _isFullscreen
-                        ? () {
-                          if (_controlsVisible) {
-                            _hideControlsTimer?.cancel();
-                            setState(() => _controlsVisible = false);
-                          } else {
-                            _revealControls();
+              ? Listener(
+                onPointerSignal: _onVideoPointerSignal,
+                child: GestureDetector(
+                  // 点击视频区域：窗口态切换播放/暂停，全屏态唤起/隐藏控制栏
+                  onTap:
+                      _isFullscreen
+                          ? () {
+                            if (_controlsVisible) {
+                              _hideControlsTimer?.cancel();
+                              setState(() => _controlsVisible = false);
+                            } else {
+                              _revealControls();
+                            }
                           }
-                        }
-                        : _togglePlay,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      _surfaceBuilder?.call(_player) ??
-                          Video(
-                            controller: _controller!,
-                            controls: NoVideoControls,
-                          ),
-                      if (danmaku.enabled && _danmakuComments.isNotEmpty)
-                        Positioned.fill(
-                          child: DanmakuOverlay(
-                            comments: _danmakuComments,
-                            option: DanmakuOption(
-                              fontSize: danmaku.fontSize,
-                              opacity: danmaku.opacity,
-                              area: danmaku.area,
+                          : _togglePlay,
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        _surfaceBuilder?.call(_player) ?? _buildNativeVideo(),
+                        if (danmaku.enabled && _danmakuComments.isNotEmpty)
+                          Positioned.fill(
+                            child: DanmakuOverlay(
+                              comments: _danmakuComments,
+                              option: DanmakuOption(
+                                fontSize: danmaku.fontSize,
+                                opacity: danmaku.opacity,
+                                area: danmaku.area,
+                              ),
+                              positionStream: _player.stream.position,
+                              playingStream: _player.stream.playing,
                             ),
-                            positionStream: _player.stream.position,
-                            playingStream: _player.stream.playing,
                           ),
-                        ),
-                      if (_session.buffering)
-                        const Center(child: CircularProgressIndicator()),
-                    ],
+                        if (_session.buffering)
+                          const Center(child: CircularProgressIndicator()),
+                        if (_wheelVolume case final volume?)
+                          Positioned(
+                            top: 16,
+                            right: 16,
+                            child: IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.72),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.all(10),
+                                  child: Text('音量 $volume%'),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               )
@@ -787,16 +1083,32 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                               alignment: WrapAlignment.center,
                               children: [
                                 FilledButton.icon(
-                                  onPressed: () => _session.open(),
+                                  onPressed:
+                                      _switchingSource
+                                          ? null
+                                          : () => _session.open(),
                                   icon: const Icon(Icons.refresh),
                                   label: const Text('重试'),
                                 ),
+                                if (!widget.isLocalFile &&
+                                    _episodeModels != null)
+                                  OutlinedButton.icon(
+                                    onPressed:
+                                        _switchingSource ? null : _switchSource,
+                                    icon: const Icon(Icons.swap_horiz),
+                                    label: Text(
+                                      _switchingSource ? '正在查找片源…' : '换源续播',
+                                    ),
+                                  ),
                                 if (_session.resumeFailed)
                                   OutlinedButton.icon(
-                                    onPressed: () {
-                                      _session.startFromBeginning();
-                                      _session.open();
-                                    },
+                                    onPressed:
+                                        _switchingSource
+                                            ? null
+                                            : () {
+                                              _session.startFromBeginning();
+                                              _session.open();
+                                            },
                                     icon: const Icon(Icons.restart_alt),
                                     label: const Text('从头播放'),
                                   ),
@@ -808,9 +1120,41 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     );
   }
 
+  Widget _buildNativeVideo() {
+    final video = Video(controller: _controller!, controls: NoVideoControls);
+    final upscale = _upscale;
+    if (upscale == null) return video;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        upscale.setViewport(
+          constraints.biggest * MediaQuery.devicePixelRatioOf(context),
+        );
+        return video;
+      },
+    );
+  }
+
+  void _showUpscaleDialog(VideoUpscale upscale) {
+    if (_upscaleDialogOpen) return;
+    _upscaleDialogOpen = true;
+    _hideControlsTimer?.cancel();
+    showDialog<void>(
+      context: context,
+      builder:
+          (context) => Theme(
+            data: _playerTheme,
+            child: VideoUpscaleDialog(upscale: upscale),
+          ),
+    ).whenComplete(() {
+      _upscaleDialogOpen = false;
+      if (mounted) _revealControls();
+    });
+  }
+
   /// 底部控制栏：进度+缓冲 / 播放 / 上下集 / 弹幕开关 / 倍速 / 音量 / 全屏
   Widget _buildControlBar({bool overlay = false}) {
     final colorScheme = _playerTheme.colorScheme;
+    final foreground = colorScheme.onSurface;
     final danmaku = ref.watch(danmakuSettingsProvider);
     final hasEpisodes = widget.episodes != null && widget.episodes!.isNotEmpty;
 
@@ -847,7 +1191,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                             playing
                                 ? Icons.pause_rounded
                                 : Icons.play_arrow_rounded,
-                            color: Colors.white,
+                            color: foreground,
                           ),
                           onPressed: _togglePlay,
                         );
@@ -858,9 +1202,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                     if (hasEpisodes) ...[
                       IconButton(
                         tooltip: '上一集',
-                        icon: const Icon(
+                        icon: Icon(
                           Icons.skip_previous_rounded,
-                          color: Colors.white,
+                          color: foreground,
                         ),
                         onPressed:
                             _currentIndex > 0
@@ -869,10 +1213,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                       ),
                       IconButton(
                         tooltip: '下一集',
-                        icon: const Icon(
-                          Icons.skip_next_rounded,
-                          color: Colors.white,
-                        ),
+                        icon: Icon(Icons.skip_next_rounded, color: foreground),
                         onPressed:
                             _currentIndex < widget.episodes!.length - 1
                                 ? () => _playEpisode(_currentIndex + 1)
@@ -889,8 +1230,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                             : Icons.subtitles_off_rounded,
                         color:
                             danmaku.enabled
-                                ? Colors.white
-                                : Colors.white.withValues(alpha: 0.55),
+                                ? foreground
+                                : foreground.withValues(alpha: 0.55),
                       ),
                       onPressed: _toggleDanmaku,
                     ),
@@ -900,7 +1241,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                       tooltip: '手动匹配弹幕',
                       icon: Icon(
                         Icons.manage_search_rounded,
-                        color: Colors.white.withValues(alpha: 0.9),
+                        color: foreground.withValues(alpha: 0.9),
                       ),
                       onPressed:
                           danmaku.hasCredentials
@@ -912,6 +1253,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                 Wrap(
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
+                    if (_upscale case final upscale?)
+                      ListenableBuilder(
+                        listenable: upscale,
+                        builder:
+                            (context, child) => IconButton(
+                              tooltip: '画质增强',
+                              icon: Icon(
+                                Icons.auto_awesome_outlined,
+                                color:
+                                    upscale.status == UpscaleStatus.active
+                                        ? colorScheme.primary
+                                        : foreground,
+                              ),
+                              onPressed:
+                                  _isInitialized
+                                      ? () => _showUpscaleDialog(upscale)
+                                      : null,
+                            ),
+                      ),
                     // 倍速
                     _buildSpeedMenu(),
 
@@ -925,7 +1285,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                         _isFullscreen
                             ? Icons.fullscreen_exit
                             : Icons.fullscreen,
-                        color: Colors.white,
+                        color: foreground,
                       ),
                       onPressed: _toggleFullscreen,
                     ),
@@ -964,14 +1324,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                     onSeek: _seekToUser,
                     barHeight: 4,
                     thumbRadius: 6,
-                    baseBarColor: Colors.white24,
-                    bufferedBarColor: Colors.white38,
+                    baseBarColor: colorScheme.onSurface.withValues(alpha: .24),
+                    bufferedBarColor: colorScheme.onSurface.withValues(
+                      alpha: .38,
+                    ),
                     progressBarColor: colorScheme.primary,
                     thumbColor: colorScheme.primary,
                     timeLabelLocation: TimeLabelLocation.sides,
                     timeLabelTextStyle: TextStyle(
                       fontSize: 11,
-                      color: Colors.white.withValues(alpha: 0.85),
+                      color: colorScheme.onSurface.withValues(alpha: 0.85),
                     ),
                   );
                 },
@@ -993,6 +1355,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   Widget _speedMenu(double current) {
     const rates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+    final colors = _playerTheme.colorScheme;
 
     return PopupMenuButton<double>(
       tooltip: '倍速',
@@ -1013,17 +1376,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                       width: 28,
                       child:
                           rate == current
-                              ? const Icon(
+                              ? Icon(
                                 Icons.check,
                                 size: 16,
-                                color: Colors.white,
+                                color: colors.onSurface,
                               )
                               : null,
                     ),
                     Text(
                       '${rate}x',
                       style: TextStyle(
-                        color: rate == current ? Colors.white : Colors.white70,
+                        color:
+                            rate == current
+                                ? colors.onSurface
+                                : colors.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -1034,8 +1400,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         child: Text(
           '${current}x',
-          style: const TextStyle(
-            color: Colors.white,
+          style: TextStyle(
+            color: colors.onSurface,
             fontSize: 13,
             fontWeight: FontWeight.w600,
           ),
@@ -1045,6 +1411,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   Widget _buildVolumeMenu() {
+    final colors = _playerTheme.colorScheme;
     return StreamBuilder<double>(
       stream: _player.stream.volume,
       initialData: _player.state.volume,
@@ -1059,7 +1426,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                 : volume < 50
                 ? Icons.volume_down_rounded
                 : Icons.volume_up_rounded,
-            color: Colors.white,
+            color: colors.onSurface,
           ),
           itemBuilder:
               (context) => [
@@ -1076,16 +1443,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                         child: Row(
                           children: [
                             IconButton(
+                              tooltip: volume <= 0 ? '取消静音' : '静音',
                               icon: Icon(
                                 volume <= 0
                                     ? Icons.volume_off_rounded
                                     : Icons.volume_up_rounded,
-                                color: Colors.white,
+                                color: colors.onSurface,
                                 size: 20,
                               ),
-                              onPressed: () {
-                                _player.setVolume(volume <= 0 ? 100 : 0);
-                              },
+                              onPressed:
+                                  () => _setVolume(
+                                    volume <= 0 ? _lastAudibleVolume : 0,
+                                  ),
                             ),
                             Expanded(
                               child: SliderTheme(
@@ -1093,11 +1462,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                                   context,
                                 ).copyWith(trackHeight: 3),
                                 child: Slider(
-                                  value: volume.clamp(0.0, 100.0),
-                                  max: 100,
-                                  onChanged: (value) {
-                                    _player.setVolume(value);
-                                  },
+                                  value: volume.clamp(0.0, _maxVolume),
+                                  max: _maxVolume,
+                                  onChanged: _setVolume,
                                 ),
                               ),
                             ),
@@ -1106,9 +1473,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                               child: Text(
                                 '${volume.round()}',
                                 textAlign: TextAlign.end,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12,
-                                  color: Colors.white70,
+                                  color: colors.onSurfaceVariant,
                                 ),
                               ),
                             ),

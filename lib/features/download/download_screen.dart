@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -18,8 +19,31 @@ class DownloadScreen extends ConsumerStatefulWidget {
 
 typedef _DownloadGroupKey = ({bool hasVideoId, String id});
 
-class _DownloadScreenState extends ConsumerState<DownloadScreen> {
+class _DownloadScreenState extends ConsumerState<DownloadScreen>
+    with WidgetsBindingObserver {
   _DownloadGroupKey? _selectedGroup;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) ref.read(downloadTasksProvider.notifier).refreshLocalFiles();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      ref.read(downloadTasksProvider.notifier).refreshLocalFiles();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -30,6 +54,7 @@ class _DownloadScreenState extends ConsumerState<DownloadScreen> {
 
     return DesktopPage(
       title: '下载管理',
+      showSearch: true,
       actions: [
         if (hasCompleted)
           TextButton.icon(
@@ -37,6 +62,11 @@ class _DownloadScreenState extends ConsumerState<DownloadScreen> {
             icon: const Icon(Icons.cleaning_services_outlined, size: 18),
             label: const Text('清除已完成'),
           ),
+        IconButton(
+          onPressed: notifier.refreshLocalFiles,
+          tooltip: '刷新本地文件状态',
+          icon: const Icon(Icons.refresh),
+        ),
       ],
       child:
           tasks.isEmpty
@@ -153,6 +183,10 @@ class _DownloadScreenState extends ConsumerState<DownloadScreen> {
   String _groupTitle(_DownloadGroupKey key, List<DownloadTask> tasks) {
     final first = tasks.first.title;
     if (!key.hasVideoId) return first;
+    for (final task in tasks) {
+      final videoTitle = task.videoTitle?.trim();
+      if (videoTitle != null && videoTitle.isNotEmpty) return videoTitle;
+    }
 
     // The saved title joins the series and episode with " - ".
     var prefix = first;
@@ -164,6 +198,106 @@ class _DownloadScreenState extends ConsumerState<DownloadScreen> {
       }
     }
     return first;
+  }
+
+  String _episodeTitle(DownloadTask task, String workTitle) {
+    final title = task.episodeTitle?.trim() ?? '';
+    if (title.isNotEmpty) return title;
+    final prefix = '$workTitle - ';
+    if (task.title.startsWith(prefix)) {
+      return task.title.substring(prefix.length);
+    }
+    final separator = task.title.lastIndexOf(' - ');
+    return task.title.substring(separator < 0 ? 0 : separator + 3);
+  }
+
+  int? _episodeNumber(DownloadTask task, String title) {
+    final index = task.episodeIndex;
+    if (index != null && index >= 0) return index + 1;
+    final match = RegExp(
+      r'^\s*(?:第\s*|EP(?:ISODE)?\s*)?(\d+)(?!\d)(?:\s*[话話集]|\s|$)',
+      caseSensitive: false,
+    ).firstMatch(title);
+    return match == null ? null : int.tryParse(match.group(1)!);
+  }
+
+  Future<void> _playLocal(
+    DownloadTask selected,
+    DownloadTasksNotifier notifier,
+  ) async {
+    if (!await File(selected.savePath).exists()) {
+      if (!mounted) return;
+      notifier.refreshLocalFiles();
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('本地视频文件缺失，请重新下载')));
+      return;
+    }
+    if (!mounted) return;
+    final videoId = selected.videoId?.trim() ?? '';
+    final related =
+        ref
+            .read(downloadTasksProvider)
+            .where(
+              (task) =>
+                  videoId.isEmpty
+                      ? task.id == selected.id
+                      : task.videoId?.trim() == videoId,
+            )
+            .toList();
+    final workTitle = _groupTitle((
+      hasVideoId: videoId.isNotEmpty,
+      id: videoId,
+    ), related.isEmpty ? [selected] : related);
+    final available = <({DownloadTask task, String title, int? number})>[];
+    for (final task in related) {
+      if (task.status == DownloadStatus.completed &&
+          await File(task.savePath).exists()) {
+        final title = _episodeTitle(task, workTitle);
+        available.add((
+          task: task,
+          title: title,
+          number: _episodeNumber(task, title),
+        ));
+      }
+    }
+    if (!mounted) return;
+    available.sort((a, b) {
+      final byNumber = (a.number ?? (1 << 30)).compareTo(b.number ?? (1 << 30));
+      if (byNumber != 0) return byNumber;
+      if (a.task.id == selected.id) return -1;
+      if (b.task.id == selected.id) return 1;
+      return b.task.createdAt.compareTo(a.task.createdAt);
+    });
+    final unique = <Object>{};
+    final playlist = <Map<String, String>>[
+      for (final entry in available)
+        if (unique.add(entry.number ?? entry.title))
+          {
+            'title': entry.title,
+            'url': entry.task.savePath,
+            'id': entry.task.id,
+            'media': 'true',
+          },
+    ];
+    final currentIndex = playlist.indexWhere(
+      (item) => item['id'] == selected.id,
+    );
+    if (currentIndex < 0) {
+      notifier.refreshLocalFiles();
+      return;
+    }
+    await launchPlayer(
+      context,
+      videoUrl: selected.savePath,
+      title: selected.title,
+      episodes: playlist,
+      currentIndex: currentIndex,
+      videoId: selected.videoId,
+      videoTitle: workTitle,
+      cover: selected.cover,
+      isLocalFile: true,
+    );
   }
 
   Widget _taskList(
@@ -196,16 +330,7 @@ class _DownloadScreenState extends ConsumerState<DownloadScreen> {
           onRemove: () => _confirmRemove(context, notifier, task),
           onShowInFolder: completed ? () => _showInFolder(task) : null,
           onPlay:
-              completed
-                  ? () => launchPlayer(
-                    context,
-                    videoUrl: task.savePath,
-                    title: task.title,
-                    videoId: task.videoId,
-                    videoTitle: task.title,
-                    isLocalFile: true,
-                  )
-                  : null,
+              completed ? () => unawaited(_playLocal(task, notifier)) : null,
         );
       },
     );
@@ -431,7 +556,9 @@ class _DownloadTaskTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final failed = task.status == DownloadStatus.failed;
+    final failed =
+        task.status == DownloadStatus.failed ||
+        task.status == DownloadStatus.missing;
     final completed = task.status == DownloadStatus.completed;
     final progress = completed ? 1.0 : task.progress.clamp(0.0, 1.0);
     final percentage = '${(progress * 100).toStringAsFixed(0)}%';
@@ -441,7 +568,8 @@ class _DownloadTaskTile extends StatelessWidget {
             : failed
             ? colors.error
             : colors.onSurfaceVariant;
-    final pathOrError = completed ? '已保存：${task.savePath}' : task.error;
+    final pathOrError =
+        task.error ?? (completed ? '已保存：${task.savePath}' : null);
 
     return Card(
       margin: EdgeInsets.zero,
@@ -466,13 +594,23 @@ class _DownloadTaskTile extends StatelessWidget {
                           style: theme.textTheme.titleMedium,
                         ),
                         const SizedBox(height: 2),
-                        Text(
-                          completed
-                              ? task.status.label
-                              : '${task.status.label} · $percentage',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: statusColor,
-                          ),
+                        Wrap(
+                          spacing: 12,
+                          children: [
+                            Text(
+                              completed || task.status == DownloadStatus.missing
+                                  ? task.status.label
+                                  : '${task.status.label} · $percentage',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: statusColor,
+                              ),
+                            ),
+                            if (task.status == DownloadStatus.downloading)
+                              Text(
+                                _formatSpeed(task.bytesPerSecond),
+                                style: theme.textTheme.bodySmall,
+                              ),
+                          ],
                         ),
                       ],
                     ),
@@ -530,5 +668,13 @@ class _DownloadTaskTile extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  static String _formatSpeed(int speed) {
+    if (speed >= 1024 * 1024) {
+      return '${(speed / (1024 * 1024)).toStringAsFixed(1)} MiB/s';
+    }
+    if (speed >= 1024) return '${(speed / 1024).toStringAsFixed(1)} KiB/s';
+    return '$speed B/s';
   }
 }

@@ -5,6 +5,10 @@ class VideoModel {
   final String? description;
   final double? rating;
   final String? year;
+  final DateTime? airDate;
+  final int? collectionCount;
+  final int? ratingCount;
+  final String? region;
   final String? genre;
   final String? source;
   final String? sourceUrl;
@@ -19,6 +23,10 @@ class VideoModel {
     this.description,
     this.rating,
     this.year,
+    this.airDate,
+    this.collectionCount,
+    this.ratingCount,
+    this.region,
     this.genre,
     this.source,
     this.sourceUrl,
@@ -35,6 +43,10 @@ class VideoModel {
       description: json['description'] as String?,
       rating: (json['rating'] as num?)?.toDouble(),
       year: json['year'] as String?,
+      airDate: parseAirDate(json['airDate']),
+      collectionCount: (json['collectionCount'] as num?)?.toInt(),
+      ratingCount: (json['ratingCount'] as num?)?.toInt(),
+      region: json['region'] as String?,
       genre: json['genre'] as String?,
       source: json['source'] as String?,
       sourceUrl: json['sourceUrl'] as String?,
@@ -58,6 +70,11 @@ class VideoModel {
       'description': description,
       'rating': rating,
       'year': year,
+      if (airDate != null)
+        'airDate': airDate!.toIso8601String().substring(0, 10),
+      if (collectionCount != null) 'collectionCount': collectionCount,
+      if (ratingCount != null) 'ratingCount': ratingCount,
+      if (region != null) 'region': region,
       'genre': genre,
       'source': source,
       'sourceUrl': sourceUrl,
@@ -74,6 +91,10 @@ class VideoModel {
     String? description,
     double? rating,
     String? year,
+    DateTime? airDate,
+    int? collectionCount,
+    int? ratingCount,
+    String? region,
     String? genre,
     String? source,
     String? sourceUrl,
@@ -88,6 +109,10 @@ class VideoModel {
       description: description ?? this.description,
       rating: rating ?? this.rating,
       year: year ?? this.year,
+      airDate: airDate ?? this.airDate,
+      collectionCount: collectionCount ?? this.collectionCount,
+      ratingCount: ratingCount ?? this.ratingCount,
+      region: region ?? this.region,
       genre: genre ?? this.genre,
       source: source ?? this.source,
       sourceUrl: sourceUrl ?? this.sourceUrl,
@@ -96,6 +121,18 @@ class VideoModel {
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }
+}
+
+/// Partial and impossible dates remain unknown instead of rolling into a season.
+DateTime? parseAirDate(Object? value) {
+  if (value is! String || !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(value)) {
+    return null;
+  }
+  final parsed = DateTime.tryParse(value);
+  if (parsed == null || parsed.toIso8601String().substring(0, 10) != value) {
+    return null;
+  }
+  return DateTime(parsed.year, parsed.month, parsed.day);
 }
 
 class EpisodeModel {

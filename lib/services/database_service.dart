@@ -41,6 +41,7 @@ class DatabaseService {
   static const String _historyClearAtKey = 'history_clear_at_v1';
   static const String _danmakuMappingKey = 'danmaku_episode_map_v1';
   static const String _bangumiMappingKey = 'bangumi_subject_map_v1';
+  static const String _airingMappingKey = 'airing_subject_map_v1';
   static const String _searchHistoryKey = 'search_history';
   static const String _sourcesKey = 'sources_v1';
   static const String _activeSourceKey = 'active_source_v1';
@@ -52,6 +53,7 @@ class DatabaseService {
     'auto_play',
     'danmaku_enabled',
     'default_quality',
+    'video_quality_v1',
     'playback_speed',
     'danmaku_app_id',
     'danmaku_app_secret',
@@ -163,7 +165,6 @@ class DatabaseService {
     _journalDir = null;
   }
 
-  @visibleForTesting
   bool get hasBridge => _bridge != null;
 
   @visibleForTesting
@@ -368,6 +369,7 @@ class DatabaseService {
       case _sourceAutoFallbackKey:
         return value is bool;
       case 'default_quality':
+      case 'video_quality_v1':
       case 'danmaku_app_id':
       case 'danmaku_app_secret':
       case 'sources_v1':
@@ -1096,6 +1098,15 @@ class DatabaseService {
     return history.where((item) => item.videoId == id).firstOrNull;
   }
 
+  /// Only caller-verified versions of the same work participate. Never match
+  /// unrelated seasons/remakes by title, or rewrite their separate histories.
+  HistoryItem? latestHistoryForVersions(Iterable<VideoModel> versions) {
+    final candidates =
+        versions.map(historyForVideo).whereType<HistoryItem>().toList();
+    candidates.sort((a, b) => b.watchedAt.compareTo(a.watchedAt));
+    return candidates.firstOrNull;
+  }
+
   /// 计算播放器写入历史所用的键，保留已确认的旧记录。
   String historyIdForVideo(VideoModel video) {
     final work = _favoriteWork(video);
@@ -1379,8 +1390,36 @@ class DatabaseService {
     } catch (_) {}
     return {};
   }
+
   // ---------------------------------------------------------------------------
   // 设置
+  VideoModel? airingSubject(int mediaId) {
+    try {
+      final raw = _store?.getString(_airingMappingKey);
+      if (raw == null) return null;
+      final entries = jsonDecode(raw) as Map;
+      final row = entries[mediaId.toString()];
+      return row is Map
+          ? VideoModel.fromJson(Map<String, dynamic>.from(row))
+          : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> setAiringSubject(int mediaId, VideoModel video) =>
+      _enqueueWrite(() async {
+        var entries = <String, dynamic>{};
+        try {
+          entries = Map<String, dynamic>.from(
+            jsonDecode(_store?.getString(_airingMappingKey) ?? '{}') as Map,
+          );
+        } catch (_) {
+          // Replace only the damaged mapping document.
+        }
+        entries[mediaId.toString()] = video.toJson();
+        await _store?.setString(_airingMappingKey, jsonEncode(entries));
+      });
   // ---------------------------------------------------------------------------
 
   // ThemeMode 三态：0 跟随系统 / 1 浅色 / 2 深色。
@@ -1404,6 +1443,10 @@ class DatabaseService {
   bool getDanmakuEnabled() => _store?.getBool('danmaku_enabled') ?? true;
   Future<void> setDanmakuEnabled(bool value) =>
       _setBool('danmaku_enabled', value);
+
+  String getVideoQuality() => _store?.getString('video_quality_v1') ?? '{}';
+  Future<void> setVideoQuality(String value) =>
+      _setString('video_quality_v1', value);
 
   String getDefaultQuality() => _store?.getString('default_quality') ?? '1080P';
   Future<void> setDefaultQuality(String value) =>
@@ -1455,7 +1498,87 @@ class DatabaseService {
 
   Future<void> saveSources(List<SourceConfig> sources) {
     final json = jsonEncode(sources.map((s) => s.toJson()).toList());
-    return _setString(_sourcesKey, json);
+    if (hasBridge) return _setString(_sourcesKey, json);
+    return _enqueueWrite(() async {
+      await _recoverSourceSubscription();
+      if (!await _store!.setString(_sourcesKey, json)) {
+        throw StateError('无法保存片源');
+      }
+    });
+  }
+
+  static const _subscriptionKey = 'source_subscription_v1';
+  static const _subscriptionPendingKey = 'source_subscription_pending_v1';
+
+  /// Keep source changes in the existing writer queue. The small journal makes
+  /// the two preference values recoverable after a process interruption.
+  Future<void> commitSourceSubscription(
+    List<SourceConfig> Function(List<SourceConfig> current) merge,
+    Map<String, Object?> metadata,
+  ) => _enqueueWrite(() async {
+    if (hasBridge) throw StateError('请在主窗口更新片源订阅');
+    await _recoverSourceSubscription();
+    final prefs = _store;
+    if (prefs == null) throw StateError('用户配置尚未加载');
+    final previousSources = prefs.getString(_sourcesKey);
+    final previousMetadata = prefs.getString(_subscriptionKey);
+    final sources = jsonEncode(
+      merge(getSources()).map((source) => source.toJson()).toList(),
+    );
+    final subscription = jsonEncode(metadata);
+    if (!await prefs.setString(
+      _subscriptionPendingKey,
+      jsonEncode({'sources': sources, 'metadata': subscription}),
+    )) {
+      throw StateError('无法保存订阅更新记录');
+    }
+    try {
+      if (!await prefs.setString(_sourcesKey, sources) ||
+          !await prefs.setString(_subscriptionKey, subscription)) {
+        throw StateError('无法保存片源订阅');
+      }
+    } catch (_) {
+      final sourcesRestored =
+          previousSources == null
+              ? await prefs.remove(_sourcesKey)
+              : await prefs.setString(_sourcesKey, previousSources);
+      final metadataRestored =
+          previousMetadata == null
+              ? await prefs.remove(_subscriptionKey)
+              : await prefs.setString(_subscriptionKey, previousMetadata);
+      if (sourcesRestored && metadataRestored) {
+        await prefs.remove(_subscriptionPendingKey);
+      }
+      rethrow;
+    }
+    if (!await prefs.remove(_subscriptionPendingKey)) {
+      throw StateError('片源已写入，更新记录尚未完成，请重试');
+    }
+  });
+
+  Future<void> recoverSourceSubscription() =>
+      _enqueueWrite(_recoverSourceSubscription);
+
+  Future<void> _recoverSourceSubscription() async {
+    final prefs = _store;
+    final raw = prefs?.getString(_subscriptionPendingKey);
+    if (raw == null || prefs == null) return;
+    final data = jsonDecode(raw) as Map;
+    final sources = data['sources'];
+    final metadata = data['metadata'];
+    if (sources is! String ||
+        metadata is! String ||
+        jsonDecode(sources) is! List ||
+        jsonDecode(metadata) is! Map) {
+      throw const FormatException('片源订阅更新记录损坏');
+    }
+    if (!await prefs.setString(_sourcesKey, sources) ||
+        !await prefs.setString(_subscriptionKey, metadata)) {
+      throw StateError('无法恢复片源订阅更新');
+    }
+    if (!await prefs.remove(_subscriptionPendingKey)) {
+      throw StateError('无法完成片源订阅更新记录');
+    }
   }
 
   String? getActiveSourceId() => _store?.getString(_activeSourceKey);

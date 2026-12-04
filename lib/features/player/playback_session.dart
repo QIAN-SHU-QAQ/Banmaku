@@ -23,6 +23,7 @@ class PlaybackSession extends ChangeNotifier {
     this.episodes,
     this.index = 0,
     this.startAt = 0,
+    this.resolveInput,
     this.resumeTimeout = const Duration(seconds: 20),
     this.seekTimeout = const Duration(seconds: 8),
     this.ambiguousErrorGrace = const Duration(seconds: 15),
@@ -39,7 +40,7 @@ class PlaybackSession extends ChangeNotifier {
       //   "Failed to recognize file format." 或仅分片路径）→ 可能是旧媒体
       //   迟到错误，新集 open 成功时不能据此终止；当前请求真实失败由
       //   open 异常或加载结束后的错误事件兜底。
-      final current = currentUrl;
+      final current = _activeInput ?? currentUrl;
       final superseded = _supersededUrl;
       final hasSuperseded =
           superseded != null && superseded.isNotEmpty && superseded != current;
@@ -102,6 +103,7 @@ class PlaybackSession extends ChangeNotifier {
   final String? videoTitle;
   final List<Map<String, String>>? episodes;
   final int startAt;
+  final Future<String> Function(String)? resolveInput;
 
   /// 续播目标允许的前置误差：HLS 首帧通常落在目标前 1-2 秒。
   static const Duration resumeToleranceBefore = Duration(seconds: 2);
@@ -144,6 +146,7 @@ class PlaybackSession extends ChangeNotifier {
 
   /// 上一次成功打开过的媒体 URL，用于归属加载期间的迟到错误。
   String? _previousOpenedUrl;
+  String? _activeInput;
 
   /// 本次请求开始前正在播放的媒体 URL（被替换媒体）：其迟到错误在
   /// 新集加载期与开始播放后都应忽略。
@@ -226,23 +229,30 @@ class PlaybackSession extends ChangeNotifier {
     _seekReplacedResume = false;
     _cancelTimers();
     _resumePending = target > Duration.zero;
-    if (_resumePending) {
-      _resumeTimer = Timer(resumeTimeout, () {
-        if (_closed || request != _request || !_resumePending) return;
-        _failResume('续播起点在 ${resumeTimeout.inSeconds} 秒内未能确认，请重试或从头播放');
-      });
-    }
     notifyListeners();
     _tail = _tail.then((_) async {
       if (_closed || request != _request) return;
       _activeRequest = request;
+      _activeInput = url;
       final volume = player.state.volume;
       final rate = player.state.rate;
       try {
         if (url.isEmpty) throw StateError('播放地址为空');
+        // Resolution/queued older opens are not media seek time. Keep them
+        // bounded separately without consuming the confirmation window.
+        final input = await (resolveInput?.call(url) ?? Future.value(url))
+            .timeout(const Duration(seconds: 30));
+        if (_closed || request != _request) return;
+        _activeInput = input;
+        if (_resumePending) {
+          _resumeTimer = Timer(resumeTimeout, () {
+            if (_closed || request != _request || !_resumePending) return;
+            _failResume('续播起点在 ${resumeTimeout.inSeconds} 秒内未能确认，请重试或从头播放');
+          });
+        }
         // 起点在加载时交给 libmpv；不要 open() 返回后立刻 seek。
         await player.open(
-          Media(url, start: target > Duration.zero ? target : null),
+          Media(input, start: target > Duration.zero ? target : null),
         );
         if (_closed || request != _request) return;
         await player.setVolume(volume);
@@ -256,7 +266,7 @@ class PlaybackSession extends ChangeNotifier {
           _failResume(loadError);
           return;
         }
-        _previousOpenedUrl = url;
+        _previousOpenedUrl = input;
         ready = true;
         final ambiguous = _ambiguousLoadError;
         if (ambiguous != null) {

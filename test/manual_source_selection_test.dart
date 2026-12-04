@@ -116,7 +116,9 @@ void main() {
   test('同时查询已启用片源，过滤空剧集，并保留部分成功的结果', () async {
     final db = DatabaseService();
     await db.saveSources([
-      ...db.getSources(),
+      ...db.getSources().where(
+        (source) => ['lziapi', '360zy'].contains(source.id),
+      ),
       const SourceConfig(
         id: 'disabled',
         name: '停用的片源',

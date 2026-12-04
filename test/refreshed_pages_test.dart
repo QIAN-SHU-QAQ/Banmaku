@@ -67,36 +67,44 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('theme choices work and unfinished settings are disabled', (
-    tester,
-  ) async {
-    final container = ProviderContainer();
-    addTearDown(container.dispose);
-    await tester.pumpWidget(
-      UncontrolledProviderScope(
-        container: container,
-        child: const MaterialApp(home: SettingsScreen()),
-      ),
-    );
-    for (final option in [
-      ('深色', ThemeMode.dark),
-      ('浅色', ThemeMode.light),
-      ('跟随系统', ThemeMode.system),
-    ]) {
-      await tester.tap(find.text(option.$1));
-      await tester.pump();
-      expect(container.read(themeModeProvider), option.$2);
-    }
-    // 自动连播已接通：是 SwitchListTile，默认开启
-    final autoPlayTile = tester.widget<SwitchListTile>(
-      find.widgetWithText(SwitchListTile, '自动播放下一集'),
-    );
-    expect(autoPlayTile.value, isTrue);
-    // 弹幕账号/样式已接通；下载路径、检查更新仍是占位（需要滚动到底部）
-    await tester.scrollUntilVisible(find.text('检查更新'), 300);
-    expect(find.text('尚未开放'), findsWidgets);
-    expect(tester.takeException(), isNull);
-  });
+  testWidgets(
+    'theme choices work and download and update settings are available',
+    (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: SettingsScreen()),
+        ),
+      );
+      for (final option in [
+        ('深色', ThemeMode.dark),
+        ('浅色', ThemeMode.light),
+        ('跟随系统', ThemeMode.system),
+      ]) {
+        await tester.tap(find.widgetWithText(ListTile, option.$1).first);
+        await tester.pump();
+        expect(container.read(themeModeProvider), option.$2);
+      }
+      // 自动连播已接通：是 SwitchListTile，默认开启
+      final autoPlayTile = tester.widget<SwitchListTile>(
+        find.widgetWithText(SwitchListTile, '自动播放下一集'),
+      );
+      expect(autoPlayTile.value, isTrue);
+      await tester.scrollUntilVisible(find.text('下载设置'), 300);
+      expect(
+        tester.widget<ListTile>(find.widgetWithText(ListTile, '下载设置')).onTap,
+        isNotNull,
+      );
+      await tester.scrollUntilVisible(find.text('检查更新'), 300);
+      expect(
+        tester.widget<ListTile>(find.widgetWithText(ListTile, '检查更新')).onTap,
+        isNotNull,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('favorite remove button confirms before removing', (
     tester,
@@ -115,13 +123,15 @@ void main() {
         child: const MaterialApp(home: FavoritesScreen()),
       ),
     );
-    await tester.tap(find.byTooltip('删除'));
+    await tester.tap(find.byTooltip('管理收藏'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消收藏'));
     await tester.pumpAndSettle();
     expect(find.text('移除收藏'), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(container.read(favoritesProvider), hasLength(1));
-    await tester.tap(find.byTooltip('删除'));
+    await tester.tap(find.text('取消收藏'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('移除'));
     await tester.pumpAndSettle();

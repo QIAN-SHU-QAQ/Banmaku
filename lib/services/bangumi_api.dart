@@ -3,6 +3,8 @@ import 'package:flutter/foundation.dart';
 
 import '../models/bangumi_info.dart';
 import '../models/video_model.dart';
+import '../models/discovery_query.dart';
+import 'catalog_transport.dart';
 
 /// Bangumi 搜索候选（R7：不再直接取搜索首项）。
 class BangumiSubjectCandidate {
@@ -56,23 +58,39 @@ class BangumiLookupResult {
 }
 
 class BangumiApi {
-  BangumiApi({Dio? dio})
-    : _dio =
-          dio ??
-          Dio(
-            BaseOptions(
-              baseUrl: 'https://api.bgm.tv',
-              connectTimeout: const Duration(seconds: 8),
-              receiveTimeout: const Duration(seconds: 12),
-              headers: {
-                'User-Agent':
-                    'Banmaku/1.0 (https://github.com/QIAN-SHU-QAQ/Banmaku)',
-                'Accept': 'application/json',
-              },
-            ),
+  BangumiApi({Dio? dio, Dio? mirrorDio, CatalogTransport? transport})
+    : _transport =
+          transport ??
+          CatalogTransport(
+            origin: dio,
+            mirror: mirrorDio,
+            mirrorFirst: dio == null,
+            includeMirror: dio == null || mirrorDio != null,
+            persistHealth: dio == null,
           );
 
-  final Dio _dio;
+  final CatalogTransport _transport;
+
+  /// Scopes cancellation/manual retry without changing overridable query methods.
+  Future<T> withRequestOptions<T>(
+    Future<T> Function() action, {
+    CancelToken? cancelToken,
+    bool retryUnhealthy = false,
+  }) => _transport.operation(
+    action,
+    cancelToken: cancelToken,
+    retryUnhealthy: retryUnhealthy,
+  );
+
+  Future<T> _request<T>(
+    Future<T> Function(Dio client, CancelToken token) send, {
+    CancelToken? cancelToken,
+    bool retryUnhealthy = false,
+  }) => _transport.request(
+    send,
+    cancelToken: cancelToken,
+    retryUnhealthy: retryUnhealthy,
+  );
 
   /// 候选低于该相似度时视为不匹配。
   static const double minMatchScore = 0.5;
@@ -96,16 +114,18 @@ class BangumiApi {
   };
 
   static const browseTags = {'国产动漫': '国产', '日本动漫': '日本'};
-  static const _catalogPageSize = 24;
+  // The public search API caps limit at 20. Keep offsets in the same units.
+  static const _catalogPageSize = 20;
 
-  Future<List<dynamic>?> _searchRows(
+  Future<List<dynamic>> _searchRows(
     String keyword, {
     int? catalogPage,
     int pageSize = _catalogPageSize,
     String? browseTag,
-  }) async {
-    final search = await _dio.post(
+  }) => _request((client, token) async {
+    final search = await client.post(
       '/v0/search/subjects',
+      cancelToken: token,
       queryParameters:
           catalogPage == null
               ? null
@@ -121,16 +141,16 @@ class BangumiApi {
       },
     );
     final data = search.data;
-    return data is Map ? (data['data'] as List?) : null;
-  }
+    final rows = data is Map ? data['data'] : null;
+    if (rows is! List) throw const FormatException('作品库响应缺少条目列表');
+    return rows;
+  });
 
   /// Search the animation catalog in Bangumi's relevance order.
   Future<List<VideoModel>> searchCatalog(String title, {int page = 1}) async {
     final keyword = title.trim();
     if (keyword.isEmpty) return [];
-    final rows = await _searchRows(keyword, catalogPage: page);
-    if (rows == null) throw const FormatException('作品库响应缺少条目列表');
-    return _catalogWorks(rows);
+    return _catalogWorks(await _searchRows(keyword, catalogPage: page));
   }
 
   /// Browse each regional tag by popularity. The combined feed takes a page
@@ -139,6 +159,8 @@ class BangumiApi {
     String category, {
     int page = 1,
   }) async {
+    final query = DiscoveryQuery.tryParse(category);
+    if (query != null) return browseDiscovery(query, page: page);
     final tag = browseTags[category];
     if (tag != null) {
       return _catalogWorks(await _browseRows(tag, page, _catalogPageSize));
@@ -156,15 +178,45 @@ class BangumiApi {
     ]);
   }
 
-  Future<List<dynamic>> _browseRows(String tag, int page, int limit) async {
-    final rows = await _searchRows(
-      '',
-      catalogPage: page,
-      pageSize: limit,
-      browseTag: tag,
+  Future<List<dynamic>> _browseRows(String tag, int page, int limit) {
+    return _searchRows('', catalogPage: page, pageSize: limit, browseTag: tag);
+  }
+
+  Future<List<VideoModel>> browseDiscovery(
+    DiscoveryQuery query, {
+    int page = 1,
+  }) async {
+    final rows = await _request((client, token) async {
+      final response = await client.post(
+        '/v0/search/subjects',
+        cancelToken: token,
+        queryParameters: {
+          'limit': _catalogPageSize,
+          'offset': (page - 1) * _catalogPageSize,
+        },
+        data: {
+          'keyword': '',
+          'sort': query.sort,
+          'filter': {
+            'type': [2],
+            'nsfw': false,
+            'air_date': query.airDateFilter,
+            if (query.region.tag != null) 'tag': [query.region.tag],
+          },
+        },
+      );
+      final data = response.data;
+      if (data is! Map || data['data'] is! List) {
+        throw const FormatException('作品库响应缺少条目列表');
+      }
+      return data['data'] as List;
+    });
+    final works = _catalogWorks(rows);
+    return query.select(
+      query.region == DiscoveryRegion.all
+          ? works
+          : works.map((work) => work.copyWith(region: query.region.label)),
     );
-    if (rows == null) throw const FormatException('作品库响应缺少条目列表');
-    return rows;
   }
 
   List<VideoModel> _catalogWorks(List<dynamic> rows) {
@@ -183,9 +235,10 @@ class BangumiApi {
                   _catalogText(images['large']) ??
                   _catalogText(images['medium'])
               : null;
-      final date = DateTime.tryParse(_catalogText(row['date']) ?? '');
+      final date = parseAirDate(_catalogText(row['date']));
       final rating = row['rating'];
       final score = rating is Map ? rating['score'] : null;
+      final collections = row['collection'];
       final tags = row['meta_tags'];
       final genres =
           tags is List
@@ -205,6 +258,24 @@ class BangumiApi {
           cover: cover,
           description: _catalogText(row['summary']),
           year: date?.year.toString(),
+          airDate: date,
+          collectionCount:
+              collections is Map
+                  ? collections.values.whereType<num>().fold<int>(
+                    0,
+                    (sum, n) => sum + n.toInt(),
+                  )
+                  : null,
+          ratingCount:
+              rating is Map && rating['total'] is num
+                  ? (rating['total'] as num).toInt()
+                  : null,
+          region:
+              tags is List && (tags.contains('国产') || tags.contains('中国'))
+                  ? '国产动漫'
+                  : tags is List && tags.contains('日本')
+                  ? '日本动漫'
+                  : null,
           genre: genres,
           rating: score is num && score > 0 ? score.toDouble() : null,
         ),
@@ -224,7 +295,7 @@ class BangumiApi {
     final keyword = title.trim();
     if (keyword.isEmpty) return const [];
     final list = await _searchRows(keyword);
-    if (list == null || list.isEmpty) return const [];
+    if (list.isEmpty) return const [];
 
     final candidates = <BangumiSubjectCandidate>[];
     for (final raw in list) {
@@ -293,7 +364,10 @@ class BangumiApi {
   /// - 搜索/主体接口网络失败 → [BangumiLookupStatus.unavailable]（详情页可重试）；
   /// - 无候选、相似度不足、季号冲突或无法唯一确定 → [BangumiLookupStatus.noMatch]（详情页可手选）；
   /// - 主体成功但角色接口失败 → success + partial=true（保留评分/制作人员）。
-  Future<BangumiLookupResult> lookup(String title, {int? subjectId}) async {
+  Future<BangumiLookupResult> lookup(String title, {int? subjectId}) =>
+      withRequestOptions(() => _lookup(title, subjectId: subjectId));
+
+  Future<BangumiLookupResult> _lookup(String title, {int? subjectId}) async {
     var resolvedId = subjectId;
     String? matchedTitle;
     if (resolvedId == null) {
@@ -393,22 +467,31 @@ class BangumiApi {
     String? matchedTitle,
   }) async {
     try {
-      final subjectResponse = await _dio.get('/v0/subjects/$subjectId');
-      final subject = subjectResponse.data;
-      if (subject is! Map<String, dynamic>) {
-        debugPrint('BangumiApi: subject 返回格式异常');
-        return (info: null, charactersFailed: false);
-      }
+      final subject = await _request((client, token) async {
+        final response = await client.get(
+          '/v0/subjects/$subjectId',
+          cancelToken: token,
+        );
+        final data = response.data;
+        if (data is! Map<String, dynamic>) {
+          throw const FormatException('Bangumi 条目响应格式异常');
+        }
+        return data;
+      });
 
       // 角色接口独立降级：失败时只保留评分/制作人员。
       var charactersRaw = const <dynamic>[];
       var charactersFailed = false;
       try {
-        final charactersResponse = await _dio.get(
-          '/v0/subjects/$subjectId/characters',
-        );
-        final data = charactersResponse.data;
-        if (data is List) charactersRaw = data;
+        charactersRaw = await _request((client, token) async {
+          final response = await client.get(
+            '/v0/subjects/$subjectId/characters',
+            cancelToken: token,
+          );
+          final data = response.data;
+          if (data is! List) throw const FormatException('Bangumi 角色响应格式异常');
+          return data;
+        });
       } catch (e) {
         charactersFailed = true;
         debugPrint('BangumiApi: 获取角色失败，降级为部分资料: $e');

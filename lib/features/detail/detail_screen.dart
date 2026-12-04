@@ -1,36 +1,71 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:banmaku/shared/widgets/bangumi_image.dart';
 
 import '../../core/utils/play_launcher.dart';
+import '../../core/utils/broadcast_episode.dart';
 import '../../models/bangumi_info.dart';
 import '../../models/video_model.dart';
 import '../../providers/bangumi_provider.dart';
 import '../../providers/download_provider.dart';
+import '../../providers/favorite_tracking_provider.dart';
 import '../../providers/favorites_provider.dart';
 import '../../providers/history_provider.dart';
 import '../../providers/scraper_provider.dart';
+import '../../providers/search_provider.dart';
 import '../../providers/video_provider.dart';
 import '../../services/bangumi_api.dart';
 import '../../services/database_service.dart';
 import '../../shared/widgets/desktop_page_header.dart';
 import '../../shared/widgets/source_picker.dart';
+import '../favorites/favorite_status_dialog.dart';
+import '../search/playback_search_groups.dart';
+import '../search/widgets/catalog_work_dialog.dart';
+import 'widgets/anibt_download_button.dart';
 import 'widgets/bangumi_match_dialog.dart';
 import 'widgets/subject_summary.dart';
+
+final _catalogPlaybackVersionsProvider = StreamProvider.autoDispose
+    .family<SearchPage, VideoModel>((ref, work) async* {
+      final search = ref.watch(playbackSearchPageLoaderProvider);
+      await for (final result in streamSearchPage(
+        search,
+        catalogSourceKeyword(work.title),
+      )) {
+        final matches = <String, VideoModel>{};
+        for (final version in result.results) {
+          if (version.episodes?.isNotEmpty == true &&
+              matchesCatalogPlayback(work, version)) {
+            matches.putIfAbsent(version.id, () => version);
+          }
+        }
+        yield SearchPage(
+          matches.values.toList(growable: false),
+          failedSources: result.failedSources,
+          sourceProgress: result.sourceProgress,
+        );
+      }
+    });
 
 class DetailScreen extends ConsumerStatefulWidget {
   final String id;
   final bool autoplay;
   final bool chooseEpisode;
+  final int? targetEpisode;
   final VideoModel? savedVideo;
+  final VideoModel? catalogWork;
+  final List<VideoModel> sourceVersions;
 
   const DetailScreen({
     super.key,
     required this.id,
     this.autoplay = false,
     this.chooseEpisode = false,
+    this.targetEpisode,
     this.savedVideo,
+    this.catalogWork,
+    this.sourceVersions = const [],
   });
 
   @override
@@ -39,16 +74,16 @@ class DetailScreen extends ConsumerStatefulWidget {
 
 class _DetailScreenState extends ConsumerState<DetailScreen> {
   bool _autoplayTriggered = false;
+  String? _selectedSourceVersionId;
+
+  VideoModel? _pickVersion(List<VideoModel> versions) =>
+      versions
+          .where((item) => item.id == _selectedSourceVersionId)
+          .firstOrNull ??
+      versions.firstOrNull;
 
   @override
   Widget build(BuildContext context) {
-    final saved = widget.savedVideo;
-    final provider =
-        saved == null
-            ? videoDetailProvider(widget.id)
-            : savedVideoDetailProvider(saved);
-    final videoDetail = ref.watch(provider);
-
     return DesktopPage(
       title: '作品详情',
       leading: IconButton(
@@ -56,108 +91,280 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
         tooltip: '返回',
         onPressed: () => context.canPop() ? context.pop() : context.go('/'),
       ),
-      child: videoDetail.when(
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error:
-            (error, stack) => Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    Icons.error_outline,
-                    size: 28,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    '加载失败',
-                    style: TextStyle(
-                      fontSize: 18,
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    error.toString(),
-                    style: TextStyle(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Wrap(
-                    spacing: 12,
-                    children: [
-                      FilledButton(
-                        onPressed: () {
-                          if (saved == null) {
-                            final scraper = ref.read(currentScraperProvider);
-                            ref.invalidate(
-                              sourceVideoDetailProvider((
-                                scraper: scraper,
-                                id: widget.id,
-                              )),
-                            );
-                          }
-                          ref.invalidate(provider);
-                        },
-                        child: const Text('重试'),
-                      ),
-                      if (saved != null)
-                        OutlinedButton(
-                          onPressed:
-                              () => pickSourceForSearch(
-                                context,
-                                ref,
-                                saved.title,
-                              ),
-                          child: const Text('切换片源'),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-        data: (video) {
-          if (widget.autoplay &&
-              !widget.chooseEpisode &&
-              !_autoplayTriggered &&
-              video.episodes?.isNotEmpty == true) {
-            _autoplayTriggered = true;
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted &&
-                  !widget.chooseEpisode &&
-                  ModalRoute.of(context)?.isCurrent != false) {
-                _playEpisode(video, 0);
-              }
-            });
-          }
-          return _buildDetail(video);
-        },
-      ),
+      child: _buildBody(),
     );
   }
 
-  Widget _buildDetail(VideoModel video) {
+  Widget _buildBody() {
+    final saved = widget.savedVideo;
+    final catalogWork =
+        widget.catalogWork ??
+        (saved?.id.startsWith('bangumi:') == true ? saved : null);
+    if (catalogWork != null) {
+      final versionsProvider = _catalogPlaybackVersionsProvider(catalogWork);
+      final versions = ref.watch(versionsProvider);
+      final result = versions.valueOrNull;
+      final playback = _pickVersion(result?.results ?? const []);
+      _selectedSourceVersionId ??= playback?.id;
+      _maybeAutoplay(playback);
+      return _buildDetail(
+        catalogWork,
+        playback: playback,
+        resumeVersions: result?.results ?? const [],
+        sources: _buildSources(
+          result?.results ?? const [],
+          playback,
+          isLoading:
+              versions.isLoading ||
+              (result?.sourceProgress.any(
+                    (source) => source.status == SearchSourceStatus.loading,
+                  ) ??
+                  false),
+          failed: versions.hasError,
+          partial: result?.failedSources.isNotEmpty == true,
+          sourceProgress: result?.sourceProgress ?? const [],
+          onRetry: () => ref.invalidate(versionsProvider),
+        ),
+      );
+    }
+    if (widget.sourceVersions.isNotEmpty) {
+      final selected = _pickVersion(widget.sourceVersions)!;
+      final detailProvider = videoDetailProvider(selected.id);
+      final details = ref.watch(detailProvider);
+      final playback =
+          details.valueOrNull ??
+          (selected.episodes?.isNotEmpty == true ? selected : null);
+      _maybeAutoplay(playback);
+      return _buildDetail(
+        widget.sourceVersions.first,
+        playback: playback,
+        resumeVersions: widget.sourceVersions,
+        sources: _buildSources(
+          widget.sourceVersions,
+          selected,
+          isLoading: details.isLoading && playback == null,
+          failed: details.hasError && playback == null,
+          onRetry: () {
+            final scraper = ref.read(currentScraperProvider);
+            ref.invalidate(
+              sourceVideoDetailProvider((scraper: scraper, id: selected.id)),
+            );
+            ref.invalidate(detailProvider);
+          },
+        ),
+      );
+    }
+    final provider =
+        saved == null
+            ? videoDetailProvider(widget.id)
+            : savedVideoDetailProvider(saved);
+    final videoDetail = ref.watch(provider);
+
+    return videoDetail.when(
+      loading: () => const Center(child: CircularProgressIndicator()),
+      error:
+          (error, stack) => Center(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  Icons.error_outline,
+                  size: 28,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  '加载失败',
+                  style: TextStyle(
+                    fontSize: 18,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  error.toString(),
+                  style: TextStyle(
+                    color: Theme.of(
+                      context,
+                    ).colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 12,
+                  children: [
+                    FilledButton(
+                      onPressed: () {
+                        if (saved == null) {
+                          final scraper = ref.read(currentScraperProvider);
+                          ref.invalidate(
+                            sourceVideoDetailProvider((
+                              scraper: scraper,
+                              id: widget.id,
+                            )),
+                          );
+                        }
+                        ref.invalidate(provider);
+                      },
+                      child: const Text('重试'),
+                    ),
+                    if (saved != null)
+                      OutlinedButton(
+                        onPressed:
+                            () =>
+                                pickSourceForSearch(context, ref, saved.title),
+                        child: const Text('切换片源'),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+      data: (video) {
+        _maybeAutoplay(video);
+        return _buildDetail(video, playback: video);
+      },
+    );
+  }
+
+  void _maybeAutoplay(VideoModel? video) {
+    if (!widget.autoplay ||
+        widget.chooseEpisode ||
+        _autoplayTriggered ||
+        video == null ||
+        video.episodes?.isNotEmpty != true) {
+      return;
+    }
+    _autoplayTriggered = true;
+    final target = widget.targetEpisode;
+    final index =
+        target == null ? 0 : broadcastEpisodeIndex(video.episodes!, target);
+    if (index == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && ModalRoute.of(context)?.isCurrent != false) {
+        _playEpisode(video, index);
+      }
+    });
+  }
+
+  Widget _buildSources(
+    List<VideoModel> versions,
+    VideoModel? selected, {
+    required bool isLoading,
+    required bool failed,
+    bool partial = false,
+    List<SearchSourceProgress> sourceProgress = const [],
+    required VoidCallback onRetry,
+  }) {
+    final theme = Theme.of(context);
+    final names = [
+      for (final version in versions)
+        version.source?.trim().isNotEmpty == true ? version.source! : '播放源',
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('播放源', style: theme.textTheme.titleSmall),
+        if (sourceProgress.isNotEmpty)
+          Text(
+            sourceProgress
+                .map(
+                  (source) =>
+                      '${source.source.name} · ${switch (source.status) {
+                        SearchSourceStatus.loading => '查询中',
+                        SearchSourceStatus.success => '已返回',
+                        SearchSourceStatus.empty => '无结果',
+                        SearchSourceStatus.failure => '失败',
+                      }}',
+                )
+                .join('   '),
+            style: theme.textTheme.bodySmall,
+          ),
+        if (versions.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              for (var i = 0; i < versions.length; i++)
+                ChoiceChip(
+                  label: Text(
+                    names.indexOf(names[i]) == names.lastIndexOf(names[i])
+                        ? names[i]
+                        : '${names[i]} · ${i + 1}',
+                  ),
+                  tooltip: versions[i].title,
+                  selected: versions[i].id == selected?.id,
+                  onSelected:
+                      (_) => setState(
+                        () => _selectedSourceVersionId = versions[i].id,
+                      ),
+                ),
+            ],
+          ),
+        ],
+        if (isLoading)
+          const Padding(
+            padding: EdgeInsets.only(top: 12),
+            child: LinearProgressIndicator(semanticsLabel: '正在查询播放源'),
+          )
+        else if (failed || partial || versions.isEmpty)
+          Wrap(
+            spacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                failed
+                    ? '播放源暂不可用'
+                    : partial
+                    ? '部分播放源查询失败'
+                    : '没有找到匹配该作品的播放源',
+                style: theme.textTheme.bodySmall,
+              ),
+              TextButton(onPressed: onRetry, child: const Text('重试播放源')),
+            ],
+          ),
+        const SizedBox(height: 12),
+      ],
+    );
+  }
+
+  Widget _buildDetail(
+    VideoModel video, {
+    required VideoModel? playback,
+    Widget? sources,
+    List<VideoModel> resumeVersions = const [],
+  }) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final query = BangumiQuery(videoId: video.id, title: video.title);
     final bangumiLookup = ref.watch(bangumiInfoProvider(query));
     final bangumi = bangumiLookup.valueOrNull?.info;
+    final catalogId =
+        video.id.startsWith('bangumi:')
+            ? int.tryParse(video.id.substring('bangumi:'.length))
+            : bangumi?.subjectId;
     ref.watch(historyProvider);
     ref.watch(favoritesProvider);
     final db = DatabaseService();
-    final history = widget.chooseEpisode ? null : db.historyForVideo(video);
+    final history =
+        widget.chooseEpisode || playback == null
+            ? null
+            : db.latestHistoryForVersions([playback, ...resumeVersions]);
     final isFavorite = db.favoriteForVideo(video) != null;
-    final episodes = video.episodes ?? const <EpisodeModel>[];
-    final watchedIndex = history?.episodeIndex;
+    final episodes = playback?.episodes ?? const <EpisodeModel>[];
+    // Episode highlighting belongs to the displayed source; Continue watching
+    // belongs to the newest confirmed history across this work's versions.
+    final watchedIndex =
+        playback == null ? null : db.historyForVideo(playback)?.episodeIndex;
     final hasWatchedEpisode =
         watchedIndex != null &&
         watchedIndex >= 0 &&
         watchedIndex < episodes.length;
     final description = video.description?.trim() ?? '';
-    final wide = MediaQuery.sizeOf(context).width >= 1200;
+    final windowWidth = MediaQuery.sizeOf(context).width;
+    final wide = windowWidth >= 1200;
+    final synopsisInSummary = windowWidth >= 880;
 
     return SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(wide ? 32 : 20, 4, wide ? 32 : 20, 28),
@@ -169,8 +376,16 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               SubjectSummary(
-                video: video,
+                video: video.copyWith(
+                  episodes: episodes,
+                  cover: video.cover ?? playback?.cover,
+                ),
                 score: bangumi?.score,
+                showSource: sources == null,
+                synopsis:
+                    description.isEmpty || !synopsisInSummary
+                        ? null
+                        : _SubjectIntroduction(description: description),
                 actions: Wrap(
                   spacing: 8,
                   runSpacing: 4,
@@ -195,9 +410,14 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
                         onPressed:
                             episodes.isEmpty
                                 ? null
-                                : () => _playEpisode(video, 0),
+                                : () => _playEpisode(playback!, 0),
                         icon: const Icon(Icons.play_arrow_rounded),
                         label: const Text('立即播放'),
+                      ),
+                    if (catalogId != null && catalogId > 0)
+                      AniBtDownloadButton(
+                        subjectId: catalogId,
+                        title: video.title,
                       ),
                     OutlinedButton.icon(
                       onPressed: () => _toggleFavorite(video),
@@ -222,6 +442,7 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      if (sources != null) sources,
                       Wrap(
                         spacing: 12,
                         runSpacing: 4,
@@ -231,7 +452,16 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
                             episodes.isEmpty ? '选集' : '选集 (${episodes.length})',
                             style: theme.textTheme.titleLarge,
                           ),
-                          if (widget.chooseEpisode)
+                          if (widget.targetEpisode case final number?)
+                            Text(
+                              broadcastEpisodeIndex(episodes, number) == null
+                                  ? '第 $number 集 · 当前来源尚未确认对应剧集'
+                                  : '第 $number 集 · 点击高亮剧集播放',
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: colors.primary,
+                              ),
+                            )
+                          else if (widget.chooseEpisode)
                             Text(
                               '请重新选集',
                               style: theme.textTheme.labelMedium?.copyWith(
@@ -248,29 +478,51 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
                         ],
                       ),
                       const SizedBox(height: 12),
-                      if (episodes.isEmpty)
+                      if (episodes.isEmpty && sources == null)
                         Text('当前片源暂无剧集', style: theme.textTheme.bodySmall)
-                      else
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (var i = 0; i < episodes.length; i++)
-                              _EpisodeThumbCard(
-                                title: episodes[i].title,
-                                index: i,
-                                isCurrent: i == watchedIndex,
-                                onTap: () => _playEpisode(video, i),
-                                onDownload: () => _downloadEpisode(video, i),
-                              ),
-                          ],
+                      else if (episodes.isNotEmpty)
+                        LayoutBuilder(
+                          builder: (context, constraints) {
+                            const gap = 8.0;
+                            final columns = (constraints.maxWidth / 150)
+                                .floor()
+                                .clamp(1, 7);
+                            final width =
+                                (constraints.maxWidth - (columns - 1) * gap) /
+                                columns;
+                            return Wrap(
+                              spacing: gap,
+                              runSpacing: gap,
+                              children: [
+                                for (var i = 0; i < episodes.length; i++)
+                                  SizedBox(
+                                    width: width,
+                                    child: _EpisodeThumbCard(
+                                      title: episodes[i].title,
+                                      index: i,
+                                      isCurrent:
+                                          i ==
+                                          (widget.targetEpisode == null
+                                              ? watchedIndex
+                                              : broadcastEpisodeIndex(
+                                                episodes,
+                                                widget.targetEpisode!,
+                                              )),
+                                      onTap: () => _playEpisode(playback!, i),
+                                      onDownload:
+                                          () => _downloadEpisode(playback!, i),
+                                    ),
+                                  ),
+                              ],
+                            );
+                          },
                         ),
                     ],
                   ),
                 ),
               ),
-              if (description.isNotEmpty) ...[
-                const SizedBox(height: 24),
+              if (!synopsisInSummary && description.isNotEmpty) ...[
+                const SizedBox(height: 20),
                 _SubjectIntroduction(description: description),
               ],
               const SizedBox(height: 20),
@@ -409,75 +661,91 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
   ) {
     final theme = Theme.of(context);
     final hasProductionInfo = bangumi.score != null || bangumi.staff.isNotEmpty;
+    final hasCharacters = bangumi.characters.isNotEmpty;
+    final characters = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('角色', style: theme.textTheme.titleMedium),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 10,
+          runSpacing: 14,
+          children: [
+            for (final character in bangumi.characters)
+              _CharacterCard(character: character),
+          ],
+        ),
+      ],
+    );
     final staff = [
       for (final entry in bangumi.staff)
-        ListTile(
-          dense: true,
-          title: Text(entry.name),
-          subtitle: Text(entry.role),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(entry.role, style: theme.textTheme.bodySmall),
+              ),
+              const SizedBox(width: 8),
+              Expanded(flex: 2, child: Text(entry.name)),
+            ],
+          ),
         ),
+      TextButton.icon(
+        onPressed: () => _showBangumiMatchDialog(video.id, video.title),
+        icon: const Icon(Icons.tune, size: 16),
+        label: const Text('资料不准确？手动匹配'),
+      ),
     ];
-
+    final scoreCount = bangumi.scoreCount;
+    final ratingSummary =
+        scoreCount == null
+            ? null
+            : Text('$scoreCount 人评分', style: theme.textTheme.bodySmall);
+    final credits = Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        child:
+            wide
+                ? Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('制作资料', style: theme.textTheme.titleMedium),
+                      if (ratingSummary != null) ratingSummary,
+                      const SizedBox(height: 8),
+                      ...staff,
+                    ],
+                  ),
+                )
+                : ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  expandedCrossAxisAlignment: CrossAxisAlignment.start,
+                  title: Text('制作资料', style: theme.textTheme.titleMedium),
+                  subtitle: ratingSummary,
+                  children: staff,
+                ),
+      ),
+    );
+    if (wide && hasCharacters && hasProductionInfo) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(child: characters),
+          const SizedBox(width: 24),
+          SizedBox(width: 310, child: credits),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (hasProductionInfo)
-          if (wide)
-            Card(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  ListTile(
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-                    title: const Text('制作资料'),
-                    subtitle:
-                        bangumi.scoreCount == null
-                            ? null
-                            : Text('${bangumi.scoreCount} 人评分'),
-                    trailing: TextButton.icon(
-                      onPressed:
-                          () => _showBangumiMatchDialog(video.id, video.title),
-                      icon: const Icon(Icons.tune, size: 16),
-                      label: const Text('资料不准确？手动匹配'),
-                    ),
-                  ),
-                  ...staff,
-                ],
-              ),
-            )
-          else
-            ExpansionTile(
-              title: const Text('制作资料'),
-              subtitle:
-                  bangumi.scoreCount == null
-                      ? null
-                      : Text('${bangumi.scoreCount} 人评分'),
-              children: [
-                ...staff,
-                ListTile(
-                  dense: true,
-                  leading: const Icon(Icons.tune, size: 18),
-                  title: const Text('资料不准确？手动匹配'),
-                  onTap: () => _showBangumiMatchDialog(video.id, video.title),
-                ),
-              ],
-            ),
-        if (bangumi.characters.isNotEmpty) ...[
-          const SizedBox(height: 16),
-          Text('角色', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 12),
-          SizedBox(
-            height: 132 + (MediaQuery.textScalerOf(context).scale(12) - 12) * 3,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: bangumi.characters.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 10),
-              itemBuilder:
-                  (context, index) =>
-                      _CharacterCard(character: bangumi.characters[index]),
-            ),
-          ),
-        ],
+        if (hasCharacters) characters,
+        if (hasCharacters && hasProductionInfo) const SizedBox(height: 16),
+        if (hasProductionInfo) credits,
       ],
     );
   }
@@ -516,9 +784,9 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
   void _playEpisode(VideoModel video, int index) async {
     final episode = video.episodes![index];
 
-    // 如果有直接播放地址，直接播放
-    if (episode.playUrl != null && episode.playUrl!.isNotEmpty) {
-      _navigateToPlayer(video, index, episode.playUrl!);
+    final url = _directEpisodeUrl(episode);
+    if (url != null) {
+      _navigateToPlayer(video, index, url);
       return;
     }
 
@@ -533,7 +801,8 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
       final scraper = ref.read(currentScraperProvider);
       final playUrls = await scraper.getPlayUrls(episode.url);
 
-      if (mounted) Navigator.pop(context);
+      if (!mounted) return;
+      Navigator.pop(context);
 
       if (playUrls.isNotEmpty) {
         _navigateToPlayer(video, index, playUrls.first);
@@ -554,6 +823,13 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
     }
   }
 
+  String? _directEpisodeUrl(EpisodeModel episode) =>
+      episode.playUrl?.isNotEmpty == true
+          ? episode.playUrl
+          : episode.urlIsMediaPlayback
+          ? episode.url
+          : null;
+
   Future<void> _downloadEpisode(VideoModel video, int index) async {
     final episode = video.episodes![index];
     ScaffoldMessenger.of(
@@ -561,8 +837,8 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
     ).showSnackBar(const SnackBar(content: Text('正在解析下载地址...')));
 
     try {
-      var url = episode.playUrl;
-      if (url == null || url.isEmpty) {
+      var url = _directEpisodeUrl(episode);
+      if (url == null) {
         final scraper = ref.read(currentScraperProvider);
         final playUrls = await scraper.getPlayUrls(episode.url);
         if (playUrls.isEmpty) {
@@ -574,7 +850,7 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
         }
         url = playUrls.first;
       }
-
+      if (!mounted) return;
       await ref
           .read(downloadTasksProvider.notifier)
           .addTask(
@@ -582,6 +858,9 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
             url: url,
             videoId: video.id,
             cover: video.cover,
+            videoTitle: video.title,
+            episodeTitle: episode.title,
+            episodeIndex: index,
           );
 
       if (!mounted) return;
@@ -596,14 +875,31 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
     }
   }
 
-  void _toggleFavorite(VideoModel video) {
-    ref.read(favoritesProvider.notifier).toggle(video).then((_) {
+  Future<void> _toggleFavorite(VideoModel video) async {
+    final db = DatabaseService();
+    final saved = db.favoriteForVideo(video);
+    final selection = await chooseFavoriteStatus(
+      context,
+      canRemove: saved != null,
+      current:
+          saved == null ? null : ref.read(favoriteTrackingProvider)[saved.id],
+    );
+    if (!mounted || selection == null) return;
+    if (saved == null || selection.remove) {
+      await ref.read(favoritesProvider.notifier).toggle(video);
       if (!mounted) return;
-      final isFav = DatabaseService().favoriteForVideo(video) != null;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(isFav ? '已加入收藏' : '已取消收藏')));
-    });
+    }
+    final id = saved?.id ?? db.favoriteForVideo(video)?.id;
+    if (id == null) return;
+    await ref
+        .read(favoriteTrackingProvider.notifier)
+        .save(id, selection.status);
+    if (!mounted) return;
+    final message =
+        selection.remove ? '已取消收藏' : '已标记为${selection.status!.label}';
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   void _navigateToPlayer(VideoModel video, int index, String videoUrl) {
@@ -627,7 +923,8 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
       videoId: DatabaseService().historyIdForVideo(video),
       videoTitle: video.title,
       cover: video.cover,
-      sourceId: video.source,
+      sourceId: video.sourceConfigId ?? video.source,
+      sourceName: video.source,
     );
   }
 }
@@ -781,7 +1078,7 @@ class _CharacterCard extends StatelessWidget {
         children: [
           Container(
             width: 84,
-            height: 84,
+            height: 108,
             decoration: BoxDecoration(
               color: colorScheme.surfaceContainerHigh,
               borderRadius: BorderRadius.circular(6),
@@ -789,9 +1086,10 @@ class _CharacterCard extends StatelessWidget {
             clipBehavior: Clip.antiAlias,
             child:
                 character.imageUrl != null
-                    ? CachedNetworkImage(
+                    ? BangumiImage(
                       imageUrl: character.imageUrl!,
-                      fit: BoxFit.cover,
+                      fit: BoxFit.contain,
+                      alignment: Alignment.topCenter,
                       errorWidget:
                           (context, url, error) => Icon(
                             Icons.person_outline,

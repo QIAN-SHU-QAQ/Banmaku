@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:audio_video_progress_bar/audio_video_progress_bar.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -55,6 +57,104 @@ void main() {
       );
       await tester.pumpAndSettle();
     }
+
+    testWidgets('the video wheel and keyboard share the 200% volume limit', (
+      tester,
+    ) async {
+      await pumpPlayback(
+        tester,
+        const MaterialApp(
+          home: PlayerScreen(
+            videoUrl: 'https://media.test/video.mp4',
+            title: '测试',
+          ),
+        ),
+      );
+      await platform.setVolume(195);
+      final videoPoint =
+          tester.getTopLeft(find.byType(PlayerScreen)) + const Offset(150, 180);
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: videoPoint,
+          scrollDelta: const Offset(0, -100),
+        ),
+      );
+      await tester.pump();
+      expect(platform.state.volume, 200);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      expect(platform.state.volume, 200);
+    });
+
+    testWidgets('unmuting restores the volume selected before mute', (
+      tester,
+    ) async {
+      await pumpPlayback(
+        tester,
+        const MaterialApp(
+          home: PlayerScreen(
+            videoUrl: 'https://media.test/video.mp4',
+            title: '测试',
+          ),
+        ),
+      );
+      await tester.tap(find.byTooltip('音量'));
+      await tester.pumpAndSettle();
+      final slider = tester.widget<Slider>(find.byType(Slider));
+      expect(slider.max, 200);
+      slider.onChanged!(150);
+      await tester.pump();
+      await tester.tap(find.byTooltip('静音'));
+      await tester.pump();
+      expect(platform.state.volume, 0);
+      await tester.tap(find.byTooltip('取消静音'));
+      await tester.pump();
+      expect(platform.state.volume, 150);
+    });
+
+    testWidgets('collapsing and reopening the episode panel keeps selection', (
+      tester,
+    ) async {
+      await pumpPlayback(
+        tester,
+        const MaterialApp(
+          home: PlayerScreen(
+            videoUrl: 'https://media.test/video.mp4',
+            title: '测试',
+            episodes: [
+              {'title': '第 5 集', 'url': 'https://media.test/video.mp4'},
+            ],
+          ),
+        ),
+      );
+      expect(find.text('1 / 1'), findsOneWidget);
+      await tester.tap(find.byTooltip('收起选集'));
+      await tester.pumpAndSettle();
+      expect(find.text('1 / 1'), findsNothing);
+      await tester.tap(find.byTooltip('展开选集'));
+      await tester.pumpAndSettle();
+      expect(find.text('1 / 1'), findsOneWidget);
+      expect(platform.opened, ['https://media.test/video.mp4']);
+    });
+
+    testWidgets(
+      'seeking a local file to the right edge targets a playable frame',
+      (tester) async {
+        await pumpPlayback(
+          tester,
+          const MaterialApp(
+            home: PlayerScreen(
+              videoUrl: 'file:///C:/fixture.ts',
+              title: '测试',
+              isLocalFile: true,
+            ),
+          ),
+        );
+        final bar = tester.widget<ProgressBar>(find.byType(ProgressBar));
+        bar.onSeek!(platform.mediaDuration);
+        await tester.pump();
+        expect(platform.seeks.single, const Duration(minutes: 9, seconds: 59));
+      },
+    );
 
     // Exercise the same argument decoding as the detached Windows process.
     MaterialApp routeToPlayerWindow(Widget home) {
@@ -200,8 +300,18 @@ void main() {
       SharedPreferences.setMockInitialValues({
         'downloads_v1': jsonEncode([task.toJson()]),
       });
-      await pumpPlayback(tester, routeToPlayerWindow(const DownloadScreen()));
-      await tester.tap(find.text(task.title));
+      final app = routeToPlayerWindow(const DownloadScreen());
+      await pumpPlayback(tester, app);
+      await tester.runAsync(() async {
+        await tester.tap(find.text(task.title));
+        final router = app.routerConfig as GoRouter;
+        for (var i = 0; i < 100; i++) {
+          if (router.routeInformationProvider.value.uri.path == '/player') {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+      });
       await tester.pumpAndSettle();
 
       final player = tester.widget<PlayerScreen>(find.byType(PlayerScreen));

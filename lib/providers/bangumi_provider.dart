@@ -2,8 +2,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../services/bangumi_api.dart';
 import '../services/database_service.dart';
+import '../services/local_catalog.dart';
 
 final bangumiApiProvider = Provider<BangumiApi>((ref) => BangumiApi());
+
+final localCatalogLoaderProvider = Provider<Future<LocalCatalog> Function()>((
+  ref,
+) {
+  Future<LocalCatalog>? index;
+  return () => index ??= LocalCatalog.load();
+});
 
 /// Bangumi 查询参数：完整视频 ID 用于关联与缓存，标题只用于搜索。
 class BangumiQuery {
@@ -29,7 +37,14 @@ final bangumiInfoProvider =
     FutureProvider.family<BangumiLookupResult, BangumiQuery>((ref, query) {
       final mapping = DatabaseService().getBangumiMapping(query.videoId);
       final subjectId = mapping?['subjectId'];
+      final catalogId =
+          query.videoId.startsWith('bangumi:')
+              ? int.tryParse(query.videoId.substring('bangumi:'.length))
+              : null;
       return ref
           .read(bangumiApiProvider)
-          .lookup(query.title, subjectId: subjectId is int ? subjectId : null);
+          .lookup(
+            query.title,
+            subjectId: subjectId is int ? subjectId : catalogId,
+          );
     });

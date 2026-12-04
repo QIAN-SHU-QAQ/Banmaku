@@ -1,4 +1,4 @@
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:banmaku/shared/widgets/bangumi_image.dart';
 import 'package:flutter/material.dart';
 
 import '../../../models/history_item.dart';
@@ -28,91 +28,105 @@ class ContinueWatchingCard extends StatelessWidget {
       color: colors.onSurfaceVariant,
     );
 
-    return Material(
-      color: colors.surfaceContainerLow,
-      shape: RoundedRectangleBorder(
+    return DecoratedBox(
+      decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: colors.outlineVariant),
+        boxShadow: [
+          BoxShadow(
+            color: colors.shadow.withValues(
+              alpha: colors.brightness == Brightness.dark ? .18 : .08,
+            ),
+            blurRadius: 8,
+            offset: const Offset(0, 3),
+          ),
+        ],
       ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        focusColor: colors.primary.withValues(alpha: 0.18),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SizedBox(width: 100, child: _ResumeArtwork(cover: item.cover)),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      item.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        color: colors.onSurface,
-                        fontWeight: FontWeight.w700,
+      child: Material(
+        color: colors.surfaceContainerLowest,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: colors.outlineVariant),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          focusColor: colors.primary.withValues(alpha: 0.18),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(width: 100, child: _ResumeArtwork(cover: item.cover)),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        item.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          color: colors.onSurface,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
-                    ),
-                    if (hasEpisode || hasSource) ...[
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          if (hasEpisode)
-                            Flexible(
-                              child: Text(
-                                episode,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: metadataStyle,
-                              ),
-                            ),
-                          if (hasEpisode && hasSource)
-                            Text(' · ', style: metadataStyle),
-                          if (hasSource)
-                            Flexible(
-                              child: Tooltip(
-                                message: source,
-                                excludeFromSemantics: true,
+                      if (hasEpisode || hasSource) ...[
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            if (hasEpisode)
+                              Flexible(
                                 child: Text(
-                                  source,
+                                  episode,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: metadataStyle,
                                 ),
                               ),
-                            ),
-                        ],
+                            if (hasEpisode && hasSource)
+                              Text(' · ', style: metadataStyle),
+                            if (hasSource)
+                              Flexible(
+                                child: Tooltip(
+                                  message: source,
+                                  excludeFromSemantics: true,
+                                  child: Text(
+                                    source,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: metadataStyle,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                      const SizedBox(height: 6),
+                      Text(
+                        '已看 ${_formatDuration(item.position)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
                       ),
+                      if (item.progress > 0) ...[
+                        const SizedBox(height: 7),
+                        LinearProgressIndicator(
+                          value: item.progress,
+                          minHeight: 4,
+                          borderRadius: BorderRadius.circular(4),
+                          backgroundColor: colors.surfaceContainerHighest,
+                          color: colors.primary,
+                        ),
+                      ],
                     ],
-                    const SizedBox(height: 6),
-                    Text(
-                      '已看 ${_formatDuration(item.position)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: colors.onSurfaceVariant,
-                      ),
-                    ),
-                    if (item.progress > 0) ...[
-                      const SizedBox(height: 7),
-                      LinearProgressIndicator(
-                        value: item.progress,
-                        minHeight: 4,
-                        borderRadius: BorderRadius.circular(4),
-                        backgroundColor: colors.surfaceContainerHighest,
-                        color: colors.primary,
-                      ),
-                    ],
-                  ],
+                  ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -148,7 +162,7 @@ class _ResumeArtwork extends StatelessWidget {
         fit: StackFit.expand,
         children: [
           if (imageUrl != null)
-            CachedNetworkImage(
+            BangumiImage(
               imageUrl: imageUrl,
               fit: BoxFit.cover,
               alignment: const Alignment(0, -0.4),

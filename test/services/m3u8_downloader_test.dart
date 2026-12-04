@@ -354,12 +354,14 @@ v/index.m3u8
     }
   });
 
-  test('master playlist 选择最高码率变体', () async {
+  test('master playlist 优先下载高分辨率，同分辨率选择高码率', () async {
     const masterUrl = 'https://cdn.test/hls/master.m3u8';
     adapter.responses[masterUrl] = utf8.encode('''
 #EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1280x720
 low/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080
+compact/index.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080
 high/index.m3u8
 ''');
@@ -378,6 +380,59 @@ high/index.m3u8
 
     expect(File(savePath).readAsBytesSync(), [7, 8, 9]);
     expect(adapter.requests.where((u) => u.contains('/low/')), isEmpty);
+    expect(adapter.requests.where((u) => u.contains('/compact/')), isEmpty);
+  });
+
+  test('最高分辨率的格式不受支持时选择下一档可下载变体', () async {
+    const master = 'https://cdn.test/hls/compatible-master.m3u8';
+    const ultra = 'https://cdn.test/hls/ultra.m3u8';
+    adapter.responses[master] = utf8.encode('''
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080
+index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=10000000,RESOLUTION=3840x2160
+ultra.m3u8
+''');
+    adapter.responses[ultra] = utf8.encode('''
+#EXTM3U
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4,
+segment.m4s
+#EXT-X-ENDLIST
+''');
+    final savePath = '${tempDir.path}/compatible.ts';
+    await downloader.download(url: master, savePath: savePath);
+    expect(adapter.requests.take(3), [master, ultra, playlistUrl]);
+    expect(File(savePath).readAsBytesSync(), [1, 2, 3, 4, 5, 6]);
+    expect(adapter.requests.any((url) => url.endsWith('.m4s')), isFalse);
+  });
+
+  test('恢复旧下载时沿用已选变体，即使主清单后来增加更高清晰度', () async {
+    const master = 'https://cdn.test/hls/resumable-master.m3u8';
+    adapter.responses[master] = utf8.encode('''
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
+index.m3u8
+''');
+    final savePath = '${tempDir.path}/resumable.ts';
+    const missingSegment = 'https://cdn.test/hls/s1.ts';
+    final segment = adapter.responses.remove(missingSegment)!;
+    await expectLater(
+      downloader.download(url: master, savePath: savePath),
+      throwsA(isA<M3u8FormatException>()),
+    );
+    adapter.responses[missingSegment] = segment;
+    adapter.responses[master] = [
+      ...adapter.responses[master]!,
+      ...utf8.encode(
+        '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nnew.m3u8\n',
+      ),
+    ];
+    adapter.requests.clear();
+    await downloader.download(url: master, savePath: savePath);
+    expect(adapter.requests.take(2), [master, playlistUrl]);
+    expect(adapter.requests.any((url) => url.endsWith('/new.m3u8')), isFalse);
+    expect(File(savePath).readAsBytesSync(), [1, 2, 3, 4, 5, 6]);
   });
 
   test('加密流显式报错', () async {

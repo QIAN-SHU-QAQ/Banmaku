@@ -205,11 +205,14 @@ foreach ($doc in @("README.md", "LICENSE")) {
     }
 }
 
-# Reset integrity labels AFTER copying (copy may preserve Low labels).
-& icacls $TargetDir /setintegritylevel Medium /T | Out-Null
-$low = (& icacls $TargetDir /T) | Select-String "Low Mandatory"
-if ($low) {
-    throw "Some files still have Low integrity labels; check permissions and rerun icacls."
+# Reset integrity labels after copying, which can preserve Low labels. Check
+# the exit code directly so localized icacls text cannot hide a failure.
+$targetDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($TargetDir))
+if ($targetDrive.DriveFormat -notin @('FAT', 'FAT32', 'exFAT')) {
+    & icacls $TargetDir /setintegritylevel Medium /T /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "无法设置部署文件的 Windows 完整性标签：$TargetDir。请检查目录权限后重新部署。"
+    }
 }
 
 if (-not $SkipShortcut -and -not [string]::IsNullOrWhiteSpace($Shortcut)) {

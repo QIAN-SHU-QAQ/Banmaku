@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 
 import 'm3u8_parser.dart';
 
@@ -16,14 +19,21 @@ class M3u8DownloadProgress {
   final M3u8DownloadPhase phase;
   final int completedSegments;
   final int totalSegments;
+  final int receivedBytes;
+  final int? totalBytes;
 
   const M3u8DownloadProgress({
     required this.phase,
     this.completedSegments = 0,
     this.totalSegments = 0,
+    this.receivedBytes = 0,
+    this.totalBytes,
   });
 
   double get fraction {
+    if (totalBytes case final int total when total > 0) {
+      return (receivedBytes / total).clamp(0.0, 1.0);
+    }
     if (totalSegments <= 0) return 0;
     return (completedSegments / totalSegments).clamp(0.0, 1.0);
   }
@@ -180,7 +190,7 @@ class _SegmentManifest {
 
 /// 纯 Dart m3u8 分片下载器。
 ///
-/// - 支持 master playlist（自动选码率最高的变体）与未加密 TS 点播列表；
+/// - 支持 master playlist（优先选最高分辨率，按码率区分同档）与未加密 TS 点播列表；
 /// - 分片并发下载，单分片失败自动重试；
 /// - 断点续传：分片落在 `<savePath>.segments/` 目录，清单指纹、URI、大小与
 ///   哈希一致才复用；清单变化或超过复用时限时重新下载，避免混拼旧分片；
@@ -207,6 +217,16 @@ class M3u8Downloader {
   final Dio _dio;
   final int concurrency;
   final int maxRetries;
+  final Stopwatch _transferClock = Stopwatch()..start();
+  int _bytesPerSecond = 0;
+  int _lastTransfer = 0;
+  double _transferCredit = 0;
+
+  set limitBytesPerSecond(int value) {
+    _bytesPerSecond = value;
+    _lastTransfer = _transferClock.elapsedMicroseconds;
+    _transferCredit = 0;
+  }
 
   /// 同一 savePath 的下载串行化：暂停后立刻继续时，新任务等待旧任务
   /// 完成清单落盘，避免两个任务同时改写分片目录。
@@ -249,11 +269,83 @@ class M3u8Downloader {
     CancelToken? cancelToken,
   }) async {
     final stopwatch = Stopwatch()..start();
+    final segmentsDir = Directory('$savePath.segments');
+    final manifestFile = File(p.join(segmentsDir.path, 'manifest.json'));
+    _SegmentManifest? previousManifest;
     onProgress?.call(
       const M3u8DownloadProgress(phase: M3u8DownloadPhase.resolving),
     );
 
-    final media = await _resolveMediaPlaylist(url, cancelToken: cancelToken);
+    final response = await _fetch(url, cancelToken);
+    final body = StreamIterator<Uint8List>(response.data!.stream);
+    late final M3u8Playlist media;
+    try {
+      final prefix = BytesBuilder(copy: false);
+      while (prefix.length < 192 && await body.moveNext()) {
+        prefix.add(body.current);
+      }
+      final initial = prefix.takeBytes();
+      final stream = _withPrefix(initial, body);
+      final type =
+          response.headers.value(Headers.contentTypeHeader)?.toLowerCase() ??
+          '';
+      final effectiveUrl = response.realUri;
+      if (_looksLikePlaylist(initial) ||
+          effectiveUrl.path.toLowerCase().endsWith('.m3u8') ||
+          type.contains('mpegurl')) {
+        previousManifest = _SegmentManifest.load(manifestFile);
+        media = await _resolveMediaPlaylist(
+          stream,
+          effectiveUrl.toString(),
+          resumeUrl: previousManifest?.playlistUrl,
+          cancelToken: cancelToken,
+        );
+      } else {
+        final ext = _mediaExtension(effectiveUrl, type, initial);
+        if (ext == null) {
+          throw M3u8FormatException('暂不支持此下载格式，或片源返回的内容不是视频');
+        }
+        final size = int.tryParse(
+          response.headers.value(Headers.contentLengthHeader) ?? '',
+        );
+        if (response.statusCode != 200) {
+          throw M3u8FormatException('媒体直链未返回完整文件');
+        }
+        final output = p.setExtension(savePath, ext);
+        final part = File('$savePath.part');
+        var received = 0;
+        void report(int bytes) {
+          received += bytes;
+          onProgress?.call(
+            M3u8DownloadProgress(
+              phase: M3u8DownloadPhase.downloading,
+              receivedBytes: received,
+              totalBytes: size,
+            ),
+          );
+        }
+
+        report(0);
+        try {
+          await _writeStream(stream, part, cancelToken, report);
+          if (received == 0 || (size != null && size != received)) {
+            throw M3u8FormatException('媒体直链文件不完整');
+          }
+          _throwIfCancelled(cancelToken, url);
+          await part.rename(output);
+        } finally {
+          if (await part.exists()) await part.delete();
+        }
+        return M3u8DownloadResult(
+          filePath: output,
+          segmentCount: 1,
+          elapsed: stopwatch.elapsed,
+        );
+      }
+    } finally {
+      await body.cancel();
+    }
+
     onProgress?.call(
       M3u8DownloadProgress(
         phase: M3u8DownloadPhase.downloading,
@@ -261,16 +353,8 @@ class M3u8Downloader {
       ),
     );
 
-    final segmentsDir = Directory('$savePath.segments');
-    final manifestFile = File(
-      '${segmentsDir.path}${Platform.pathSeparator}manifest.json',
-    );
     final fingerprint = _fingerprint(media);
-    var reusable = await _loadReusableManifest(
-      manifestFile,
-      fingerprint,
-      media,
-    );
+    var reusable = _reusableManifest(previousManifest, fingerprint, media);
     if (reusable == null) {
       // 清单变化或已过期：清空旧分片，避免混拼。
       await _clearSegments(segmentsDir);
@@ -294,6 +378,7 @@ class M3u8Downloader {
     await manifest.save(manifestFile);
 
     var completed = 0;
+    var received = 0;
     final total = media.segments.length;
     void report(M3u8DownloadPhase phase) {
       onProgress?.call(
@@ -301,8 +386,14 @@ class M3u8Downloader {
           phase: phase,
           completedSegments: completed,
           totalSegments: total,
+          receivedBytes: received,
         ),
       );
+    }
+
+    void reportBytes(int bytes) {
+      received += bytes;
+      report(M3u8DownloadPhase.downloading);
     }
 
     report(M3u8DownloadPhase.downloading);
@@ -323,12 +414,18 @@ class M3u8Downloader {
             entry,
             file,
             cancelToken,
+            reportBytes,
           );
           if (!reusable) {
             if (await file.exists()) await file.delete();
             final part = File('${file.path}.part');
             if (await part.exists()) await part.delete();
-            final meta = await _downloadSegment(entry.url, part, cancelToken);
+            final meta = await _downloadSegment(
+              entry.url,
+              part,
+              cancelToken,
+              reportBytes,
+            );
             if (cancelToken?.isCancelled ?? false) return;
             await part.rename(file.path);
             entry.size = meta.size;
@@ -361,20 +458,27 @@ class M3u8Downloader {
     if (!await parent.exists()) {
       await parent.create(recursive: true);
     }
-    final sink = output.openWrite();
+    final pendingOutput = File('$savePath.part');
     try {
-      for (var i = 0; i < total; i++) {
-        final part = File(
-          '${segmentsDir.path}${Platform.pathSeparator}${_segmentName(i)}',
-        );
-        if (!await part.exists()) {
-          throw M3u8FormatException('分片缺失：${part.path}');
+      final sink = pendingOutput.openWrite();
+      try {
+        for (var i = 0; i < total; i++) {
+          _throwIfCancelled(cancelToken, url);
+          final part = File(
+            '${segmentsDir.path}${Platform.pathSeparator}${_segmentName(i)}',
+          );
+          if (!await part.exists()) {
+            throw M3u8FormatException('分片缺失：${part.path}');
+          }
+          await sink.addStream(part.openRead());
         }
-        await sink.addStream(part.openRead());
+      } finally {
+        await sink.close();
       }
+      _throwIfCancelled(cancelToken, url);
+      await pendingOutput.rename(output.path);
     } finally {
-      await sink.flush();
-      await sink.close();
+      if (await pendingOutput.exists()) await pendingOutput.delete();
     }
 
     // 成功后清理临时分片与清单
@@ -393,12 +497,11 @@ class M3u8Downloader {
     );
   }
 
-  Future<_SegmentManifest?> _loadReusableManifest(
-    File manifestFile,
+  _SegmentManifest? _reusableManifest(
+    _SegmentManifest? existing,
     String fingerprint,
     M3u8Playlist media,
-  ) async {
-    final existing = _SegmentManifest.load(manifestFile);
+  ) {
     if (existing == null) return null;
     if (existing.fingerprint != fingerprint) {
       debugPrint('下载清单已变化，重新下载分片');
@@ -427,6 +530,7 @@ class M3u8Downloader {
     _SegmentEntry entry,
     File file,
     CancelToken? cancelToken,
+    void Function(int) onBytes,
   ) async {
     if (entry.size == null || entry.sha256 == null) return false;
     if (entry.etag == null && entry.lastModified == null) return false;
@@ -439,29 +543,28 @@ class M3u8Downloader {
       if (entry.lastModified != null) 'If-Modified-Since': entry.lastModified!,
     };
     try {
-      final response = await _dio.get<List<int>>(
+      final response = await _dio.get<ResponseBody>(
         entry.url,
         cancelToken: cancelToken,
         options: Options(
-          responseType: ResponseType.bytes,
+          responseType: ResponseType.stream,
           headers: headers,
-          validateStatus: (_) => true,
+          validateStatus: (status) => status == 200 || status == 304,
         ),
       );
       if (response.statusCode == 304) {
         return true;
       }
-      final bytes = response.data;
-      if (response.statusCode == 200 && bytes != null && bytes.isNotEmpty) {
+      if (response.data != null) {
         // 远端内容已变化/未支持条件请求：用这次响应覆盖，避免继续用旧分片。
         final part = File('${file.path}.part');
         if (await part.exists()) await part.delete();
-        await part.writeAsBytes(bytes, flush: true);
+        final meta = await _writeSegment(response, part, cancelToken, onBytes);
         await part.rename(file.path);
-        entry.size = bytes.length;
-        entry.sha256 = sha256.convert(bytes).toString();
-        entry.etag = response.headers.value('etag');
-        entry.lastModified = response.headers.value('last-modified');
+        entry.size = meta.size;
+        entry.sha256 = meta.sha256;
+        entry.etag = meta.etag;
+        entry.lastModified = meta.lastModified;
         return true;
       }
       return false;
@@ -499,24 +602,38 @@ class M3u8Downloader {
   }
 
   Future<M3u8Playlist> _resolveMediaPlaylist(
+    Stream<List<int>> body,
     String url, {
+    String? resumeUrl,
     CancelToken? cancelToken,
   }) async {
-    var playlist = M3u8Parser.parse(
-      await _fetchText(url, cancelToken),
-      baseUrl: url,
-    );
-
-    if (playlist.isMaster) {
-      _ensureSupported(playlist);
-      final variant = _pickVariant(playlist.variants);
-      playlist = M3u8Parser.parse(
-        await _fetchText(variant.url, cancelToken),
-        baseUrl: variant.url,
-      );
+    final playlist = M3u8Parser.parse(await _readPlaylist(body), baseUrl: url);
+    if (!playlist.isMaster) {
+      _ensureSupported(playlist, requireSegments: true);
+      return playlist;
     }
-    _ensureSupported(playlist, requireSegments: true);
-    return playlist;
+    _ensureSupported(playlist);
+    final variants = _rankVariants(playlist.variants, resumeUrl: resumeUrl);
+    M3u8FormatException? firstError;
+    for (final variant in variants) {
+      _throwIfCancelled(cancelToken, variant.url);
+      try {
+        final response = await _fetch(variant.url, cancelToken);
+        final media = M3u8Parser.parse(
+          await _readPlaylist(response.data!.stream),
+          baseUrl: response.realUri.toString(),
+        );
+        _ensureSupported(media, requireSegments: true);
+        return media;
+      } on M3u8FormatException catch (error) {
+        _throwIfCancelled(cancelToken, variant.url);
+        // A resumed task keeps its original quality when that variant still
+        // appears in the current master playlist.
+        if (variant.url == resumeUrl) rethrow;
+        firstError ??= error;
+      }
+    }
+    throw firstError ?? M3u8FormatException('没有可下载的清晰度');
   }
 
   /// R3：下载主体开始前拒绝不支持的格式，避免输出不完整文件却报告成功。
@@ -542,22 +659,39 @@ class M3u8Downloader {
     }
   }
 
-  M3u8Variant _pickVariant(List<M3u8Variant> variants) {
-    final sorted = [...variants]
-      ..sort((a, b) => (b.bandwidth ?? 0).compareTo(a.bandwidth ?? 0));
-    return sorted.first;
+  List<M3u8Variant> _rankVariants(
+    List<M3u8Variant> variants, {
+    required String? resumeUrl,
+  }) => [...variants]..sort((a, b) {
+    final aResumes = a.url == resumeUrl;
+    final bResumes = b.url == resumeUrl;
+    if (aResumes != bResumes) return aResumes ? -1 : 1;
+    final byResolution = _pixelCount(b).compareTo(_pixelCount(a));
+    if (byResolution != 0) return byResolution;
+    return (b.bandwidth ?? 0).compareTo(a.bandwidth ?? 0);
+  });
+
+  static int _pixelCount(M3u8Variant variant) {
+    final dimensions = variant.resolution?.toLowerCase().split('x');
+    if (dimensions == null || dimensions.length != 2) return 0;
+    final width = int.tryParse(dimensions[0]);
+    final height = int.tryParse(dimensions[1]);
+    if (width == null || height == null || width <= 0 || height <= 0) return 0;
+    return width * height;
   }
 
-  Future<String> _fetchText(String url, CancelToken? cancelToken) async {
+  Future<Response<ResponseBody>> _fetch(
+    String url,
+    CancelToken? cancelToken,
+  ) async {
     try {
-      final response = await _dio.get<String>(
+      return await _dio.get<ResponseBody>(
         url,
         cancelToken: cancelToken,
-        options: Options(responseType: ResponseType.plain),
+        options: Options(responseType: ResponseType.stream),
       );
-      return response.data ?? '';
     } on DioException catch (e) {
-      throw M3u8FormatException('获取播放列表失败：${e.message ?? e.type.name}');
+      throw M3u8FormatException('获取下载地址失败：${e.message ?? e.type.name}');
     }
   }
 
@@ -565,26 +699,17 @@ class M3u8Downloader {
     String url,
     File file,
     CancelToken? cancelToken,
+    void Function(int) onBytes,
   ) async {
     Object? lastError;
     for (var attempt = 1; attempt <= maxRetries; attempt++) {
       try {
-        final response = await _dio.get<List<int>>(
+        final response = await _dio.get<ResponseBody>(
           url,
           cancelToken: cancelToken,
-          options: Options(responseType: ResponseType.bytes),
+          options: Options(responseType: ResponseType.stream),
         );
-        final bytes = response.data;
-        if (bytes == null || bytes.isEmpty) {
-          throw M3u8FormatException('分片为空：$url');
-        }
-        await file.writeAsBytes(bytes, flush: true);
-        return _SegmentMeta(
-          size: bytes.length,
-          sha256: sha256.convert(bytes).toString(),
-          etag: response.headers.value('etag'),
-          lastModified: response.headers.value('last-modified'),
-        );
+        return await _writeSegment(response, file, cancelToken, onBytes);
       } catch (e) {
         lastError = e;
         if (cancelToken?.isCancelled ?? false) {
@@ -599,6 +724,146 @@ class M3u8Downloader {
       }
     }
     throw M3u8FormatException('分片下载失败（重试 $maxRetries 次）：$url ($lastError)');
+  }
+
+  Future<_SegmentMeta> _writeSegment(
+    Response<ResponseBody> response,
+    File file,
+    CancelToken? cancelToken,
+    void Function(int) onBytes,
+  ) async {
+    if (response.data == null) throw M3u8FormatException('媒体分片为空');
+    final size = await _writeStream(
+      response.data!.stream,
+      file,
+      cancelToken,
+      onBytes,
+    );
+    final expected = int.tryParse(
+      response.headers.value(Headers.contentLengthHeader) ?? '',
+    );
+    if (size == 0 || (expected != null && size != expected)) {
+      throw M3u8FormatException('媒体分片不完整');
+    }
+    return _SegmentMeta(
+      size: size,
+      sha256: await _hashFile(file),
+      etag: response.headers.value('etag'),
+      lastModified: response.headers.value('last-modified'),
+    );
+  }
+
+  Future<int> _writeStream(
+    Stream<List<int>> stream,
+    File file,
+    CancelToken? token,
+    void Function(int) onBytes,
+  ) async {
+    final output = await file.open(mode: FileMode.write);
+    var size = 0;
+    try {
+      await for (final chunk in stream) {
+        var offset = 0;
+        while (offset < chunk.length) {
+          _throwIfCancelled(token, file.path);
+          final count = _takeTransferCredit(chunk.length - offset);
+          if (count == 0) {
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+            continue;
+          }
+          await output.writeFrom(chunk, offset, offset + count);
+          offset += count;
+          size += count;
+          onBytes(count);
+        }
+      }
+      return size;
+    } finally {
+      await output.close();
+    }
+  }
+
+  int _takeTransferCredit(int maximum) {
+    final limit = _bytesPerSecond;
+    if (limit == 0) return maximum;
+    final now = _transferClock.elapsedMicroseconds;
+    _transferCredit = math.min(
+      math.max(1, limit / 4).toDouble(),
+      _transferCredit + (now - _lastTransfer) * limit / 1000000,
+    );
+    _lastTransfer = now;
+    final count = math.min(maximum, _transferCredit.floor());
+    _transferCredit -= count;
+    return count;
+  }
+
+  static void _throwIfCancelled(CancelToken? token, String path) {
+    if (token?.isCancelled ?? false) {
+      throw DioException.requestCancelled(
+        requestOptions: RequestOptions(path: path),
+        reason: '已取消',
+      );
+    }
+  }
+
+  static Future<String> _readPlaylist(Stream<List<int>> stream) async {
+    final buffer = BytesBuilder();
+    await for (final chunk in stream) {
+      if (buffer.length + chunk.length > 4 * 1024 * 1024) {
+        throw M3u8FormatException('播放列表超过大小上限');
+      }
+      buffer.add(chunk);
+    }
+    return utf8.decode(buffer.takeBytes(), allowMalformed: true);
+  }
+
+  static Stream<List<int>> _withPrefix(
+    Uint8List prefix,
+    StreamIterator<Uint8List> body,
+  ) async* {
+    yield prefix;
+    while (await body.moveNext()) {
+      yield body.current;
+    }
+  }
+
+  static bool _looksLikePlaylist(Uint8List bytes) => utf8
+      .decode(bytes.take(64).toList(), allowMalformed: true)
+      .trimLeft()
+      .startsWith('#EXTM3U');
+
+  static String? _mediaExtension(Uri url, String type, Uint8List bytes) {
+    if (type.contains('html') ||
+        type.contains('json') ||
+        type.contains('xml')) {
+      return null;
+    }
+    if (bytes.length >= 8 &&
+        String.fromCharCodes(bytes.sublist(4, 8)) == 'ftyp') {
+      return p.extension(url.path).toLowerCase() == '.mov' ? '.mov' : '.mp4';
+    }
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x1a &&
+        bytes[1] == 0x45 &&
+        bytes[2] == 0xdf &&
+        bytes[3] == 0xa3) {
+      return type.contains('webm') || url.path.toLowerCase().endsWith('.webm')
+          ? '.webm'
+          : '.mkv';
+    }
+    if (bytes.length > 188 && bytes[0] == 0x47 && bytes[188] == 0x47) {
+      return '.ts';
+    }
+    if (bytes.length >= 9 &&
+        String.fromCharCodes(bytes.sublist(0, 3)) == 'FLV') {
+      return '.flv';
+    }
+    if (bytes.length >= 12 &&
+        String.fromCharCodes(bytes.sublist(0, 4)) == 'RIFF' &&
+        String.fromCharCodes(bytes.sublist(8, 12)) == 'AVI ') {
+      return '.avi';
+    }
+    return null;
   }
 
   static String _segmentName(int index) =>

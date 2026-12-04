@@ -1,7 +1,3 @@
-import 'dart:convert';
-import 'dart:io';
-
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -10,21 +6,12 @@ import '../../models/history_item.dart';
 import '../../models/video_model.dart';
 import '../../providers/scraper_provider.dart';
 import '../../services/database_service.dart';
-import '../../services/prefs_bridge.dart';
 import '../../services/scraper/lziapi_scraper.dart';
 import '../../shared/widgets/source_picker.dart';
 import 'history_resume.dart';
+import 'local_playback_progress.dart';
 
-/// 当前进程是否运行在 `flutter test` 里（测试环境不启动独立进程）。
-bool get _isFlutterTest =>
-    !kIsWeb &&
-    (const bool.fromEnvironment('FLUTTER_TEST') ||
-        Platform.environment['FLUTTER_TEST'] == 'true');
-
-/// 打开播放器：启动一个独立的本程序进程来显示播放窗口。
-///
-/// 独立进程的好处：关闭播放窗口只结束该进程，主界面完全不受影响。
-/// 如果启动失败（例如 flutter test 或非 Windows），回退到主窗口内路由播放。
+/// 在当前窗口进入播放器，返回时恢复调用方所在的页面。
 Future<void> launchPlayer(
   BuildContext context, {
   required String videoUrl,
@@ -38,7 +25,18 @@ Future<void> launchPlayer(
   String? sourceId,
   String? sourceName,
   bool isLocalFile = false,
+  bool replaceCurrent = false,
 }) async {
+  if (isLocalFile &&
+      startAt == 0 &&
+      episodes != null &&
+      currentIndex >= 0 &&
+      currentIndex < episodes.length) {
+    final downloadId = episodes[currentIndex]['id'];
+    if (downloadId != null && downloadId.isNotEmpty) {
+      startAt = await localPlaybackStart(downloadId);
+    }
+  }
   final extra = <String, dynamic>{
     'videoUrl': videoUrl,
     'title': title,
@@ -51,24 +49,14 @@ Future<void> launchPlayer(
     'sourceId': sourceId,
     'sourceName': sourceName,
     'isLocalFile': isLocalFile,
-    // 主进程配置桥端口：播放器的进度/设置写入经由主进程持久化。
-    'bridgePort': PrefsBridgeServer.instance?.port,
   };
 
-  if (!kIsWeb && Platform.isWindows && !_isFlutterTest) {
-    try {
-      await Process.start(Platform.resolvedExecutable, [
-        '--player',
-        jsonEncode(extra),
-      ], mode: ProcessStartMode.detached);
-      return;
-    } catch (e) {
-      debugPrint('启动独立播放进程失败，回退到窗口内播放: $e');
-    }
-  }
-
   if (!context.mounted) return;
-  context.push('/player', extra: extra);
+  if (replaceCurrent) {
+    context.pushReplacement('/player', extra: extra);
+  } else {
+    context.push('/player', extra: extra);
+  }
 }
 
 /// 正在解析续播目标的作品，防止双击重复打开播放器。

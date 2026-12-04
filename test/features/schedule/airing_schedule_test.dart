@@ -1,8 +1,63 @@
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:banmaku/features/schedule/airing_schedule.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('排期网络失败时读取同范围缓存并标记更新时间', () async {
+    SharedPreferences.setMockInitialValues({});
+    final start = DateTime(2026, 12, 2);
+    final end = DateTime(2026, 12, 9);
+    var fail = false;
+    final dio =
+        Dio()
+          ..interceptors.add(
+            InterceptorsWrapper(
+              onRequest: (options, handler) {
+                if (fail) {
+                  handler.reject(
+                    DioException(
+                      requestOptions: options,
+                      type: DioExceptionType.connectionError,
+                    ),
+                  );
+                  return;
+                }
+                handler.resolve(
+                  Response(
+                    requestOptions: options,
+                    data: {
+                      'data': {
+                        'Page': {
+                          'pageInfo': {'hasNextPage': false},
+                          'airingSchedules': [
+                            _entry(
+                              start.millisecondsSinceEpoch ~/ 1000,
+                              '缓存作品',
+                            ),
+                          ],
+                        },
+                      },
+                    },
+                  ),
+                );
+              },
+            ),
+          );
+    final repository = AiringScheduleRepository(dio: dio, persistCache: true);
+    await repository.load(start, end);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    fail = true;
+    final saved = await repository.load(start, end);
+    expect(saved.single.title, '缓存作品');
+    expect(repository.cachedAt, isNotNull);
+    await expectLater(
+      repository.load(end, DateTime(2026, 12, 16)),
+      throwsA(isA<DioException>()),
+    );
+  });
   test(
     'loads all pages and keeps only the requested local date range',
     () async {
@@ -55,6 +110,7 @@ void main() {
       expect(result.map((entry) => entry.title), ['第一部', '第二部']);
       expect(result.first.airingAt, start);
       expect(result.first.episode, 4);
+      expect(result.first.mediaId, 123);
       expect(result.first.coverUrl, 'https://example.com/cover.jpg');
     },
   );
@@ -93,6 +149,7 @@ Map<String, Object> _entry(int seconds, String title, {bool adult = false}) => {
   'airingAt': seconds,
   'episode': 4,
   'media': {
+    'id': 123,
     'isAdult': adult,
     'title': {'native': title},
     'coverImage': {'medium': 'https://example.com/cover.jpg'},

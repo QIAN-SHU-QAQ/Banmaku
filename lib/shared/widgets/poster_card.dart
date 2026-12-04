@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:banmaku/shared/widgets/bangumi_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -24,6 +24,81 @@ SliverGridDelegateWithFixedCrossAxisCount posterGridDelegate(
     mainAxisSpacing: spacing,
     mainAxisExtent: tileWidth * 1.5 + PosterCard.captionHeight(context),
   );
+}
+
+SliverGridDelegateWithMaxCrossAxisExtent localCatalogGridDelegate(
+  BuildContext context,
+) => SliverGridDelegateWithMaxCrossAxisExtent(
+  maxCrossAxisExtent: 320,
+  mainAxisExtent: PosterCard.captionHeight(context) + 20,
+  crossAxisSpacing: 12,
+  mainAxisSpacing: 12,
+);
+
+class LocalCatalogCard extends StatelessWidget {
+  const LocalCatalogCard({super.key, required this.work, required this.onOpen});
+
+  final VideoModel work;
+  final VoidCallback onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final metadata = [
+      if (work.year?.isNotEmpty == true) work.year!,
+      if (work.genre?.isNotEmpty == true) work.genre!,
+    ].join(' · ');
+
+    return Material(
+      color: theme.colorScheme.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(12),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onOpen,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      work.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        height: 1.25,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (metadata.isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        metadata,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// A portrait cover with two title lines and one metadata line.
@@ -242,7 +317,7 @@ class _PosterCardState extends State<PosterCard> {
     );
     if (cover == null || cover.isEmpty) return placeholder;
 
-    return CachedNetworkImage(
+    return BangumiImage(
       imageUrl: cover.startsWith('http') ? cover : 'https://yhdm.me$cover',
       fit: BoxFit.cover,
       placeholder: (_, __) => placeholder,
